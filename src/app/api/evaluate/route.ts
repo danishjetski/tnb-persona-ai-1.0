@@ -4,60 +4,63 @@ import { readPersonaProfiles } from "@/lib/persona-files";
 import type { EvaluationResult, PersonaEvaluation, PersonaId, PersonaProfile, ReadinessStatus, ScoringPrecision } from "@/lib/types";
 
 export const runtime = "nodejs";
-export const maxDuration = 120;
+export const maxDuration = 60;
 
 const primaryModel = "gemini-3.5-flash-lite";
 const fallbackModel = "gemini-2.5-flash-lite";
 const maxInlineBytes = 4 * 1024 * 1024;
-const busyMessage = "The AI evaluation service is temporarily busy. Please try again in a few seconds.";
 
-class EvaluationServiceBusyError extends Error {
-  constructor() {
-    super(busyMessage);
-    this.name = "EvaluationServiceBusyError";
+class EvaluationServiceRetryError extends Error {
+  readonly causeError: unknown;
+
+  constructor(causeError: unknown) {
+    super("Evaluation service retries were exhausted.");
+    this.name = "EvaluationServiceRetryError";
+    this.causeError = causeError;
   }
 }
 
 const stringArray = { type: Type.ARRAY, items: { type: Type.STRING } };
+
 function createResponseSchema(validPersonaIds: PersonaId[]) {
   return {
-  type: Type.OBJECT,
-  properties: {
-    evaluations: {
-      type: Type.ARRAY,
-      minItems: validPersonaIds.length,
-      maxItems: validPersonaIds.length,
-      items: {
+    type: Type.OBJECT,
+    properties: {
+      evaluations: {
+        type: Type.ARRAY,
+        minItems: validPersonaIds.length,
+        maxItems: validPersonaIds.length,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            personaId: { type: Type.STRING, enum: validPersonaIds },
+            hitScore: {
+              type: Type.NUMBER,
+              minimum: 1,
+              maximum: 10,
+              description: "A score from 1.0 to 10.0, using the requested scoring precision.",
+            },
+            immediateReaction: { type: Type.STRING },
+            whatWorks: stringArray,
+            whatFails: stringArray,
+            idealHook: { type: Type.STRING },
+            mustHaves: stringArray,
+            avoid: stringArray,
+          },
+          required: ["personaId", "hitScore", "immediateReaction", "whatWorks", "whatFails", "idealHook", "mustHaves", "avoid"],
+        },
+      },
+      executiveSummary: {
         type: Type.OBJECT,
         properties: {
-          personaId: { type: Type.STRING, enum: validPersonaIds },
-          hitScore: {
-            type: Type.NUMBER,
-            minimum: 1,
-            maximum: 10,
-            description: "A score from 1.0 to 10.0, using the requested scoring precision.",
-          },
-          immediateReaction: { type: Type.STRING },
-          whatWorks: stringArray,
-          whatFails: stringArray,
-          idealHook: { type: Type.STRING },
-          mustHaves: stringArray,
-          avoid: stringArray,
+          strengths: stringArray,
+          criticalBlockers: stringArray,
+          recommendedAction: { type: Type.STRING },
         },
-        required: ["personaId", "hitScore", "immediateReaction", "whatWorks", "whatFails", "idealHook", "mustHaves", "avoid"],
+        required: ["strengths", "criticalBlockers", "recommendedAction"],
       },
     },
-    executiveSummary: {
-      type: Type.OBJECT,
-      properties: {
-        strengths: stringArray,
-        criticalBlockers: stringArray,
-        recommendedAction: { type: Type.STRING },
-      },
-      required: ["strengths", "criticalBlockers", "recommendedAction"],
-    },
-  },
-  required: ["evaluations", "executiveSummary"],
+    required: ["evaluations", "executiveSummary"],
   };
 }
 
@@ -71,6 +74,74 @@ type RequestMaterial = {
   mimeType?: string;
   scoringPrecision?: ScoringPrecision;
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getErrorStatus(error: unknown) {
+  if (!isRecord(error)) return Number.NaN;
+  const status = error.status ?? error.statusCode ?? error.code;
+  if (typeof status === "number") return status;
+  if (typeof status === "string" && /^\d{3}$/.test(status)) return Number(status);
+  return Number.NaN;
+}
+
+function getErrorDetails(error: unknown) {
+  if (isRecord(error)) {
+    const message = typeof error.message === "string" ? error.message : error instanceof Error ? error.message : "";
+    const status = "status" in error ? String(error.status) : "";
+    const statusCode = "statusCode" in error ? String(error.statusCode) : "";
+    const code = "code" in error ? String(error.code) : "";
+    return `${message} ${status} ${statusCode} ${code}`.trim();
+  }
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function classifyEvaluationFailure(error: unknown) {
+  const details = getErrorDetails(error);
+  const status = getErrorStatus(error);
+  if (
+    status === 401 ||
+    status === 403 ||
+    /API_KEY_INVALID|invalid api key|unauthorized|authentication failed|permission denied/i.test(details)
+  ) {
+    return {
+      status: 401,
+      message: "The configured AI API key was rejected. Check the key in API Key settings or your server environment.",
+    };
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED|rate.?limit|\b429\b/i.test(details)) {
+    return {
+      status: 429,
+      message: "The AI evaluation service rate limit has been reached. Wait briefly, then try again.",
+    };
+  }
+  if (
+    status === 408 ||
+    status === 504 ||
+    /ETIMEDOUT|ECONNABORTED|AbortError|timed?\s*out|deadline exceeded|timeout/i.test(details)
+  ) {
+    return {
+      status: 504,
+      message: "The AI evaluation request timed out. Try again, or use a smaller file.",
+    };
+  }
+  if (
+    status === 503 ||
+    /UNAVAILABLE|high demand|\b503\b|temporarily unavailable/i.test(details)
+  ) {
+    return {
+      status: 503,
+      message: "The AI evaluation service is temporarily unavailable. Please try again in a few seconds.",
+    };
+  }
+  return {
+    status: 502,
+    message: "The AI evaluation could not be completed. Please try again; if the issue continues, check the server logs.",
+  };
+}
 
 const allowedMimeTypes = new Set([
   "image/png",
@@ -100,24 +171,9 @@ function getMimeType(fileName: string, providedMimeType: string) {
   return mimeByExtension[extension] || "";
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function getErrorDetails(error: unknown) {
-  if (isRecord(error)) {
-    const message = typeof error.message === "string" ? error.message : error instanceof Error ? error.message : "";
-    const status = "status" in error ? String(error.status) : "";
-    const code = "code" in error ? String(error.code) : "";
-    return `${message} ${status} ${code}`.trim();
-  }
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
-
 function isTransientAvailabilityError(error: unknown) {
   const details = getErrorDetails(error);
-  const status = isRecord(error) ? Number(error.status ?? error.code) : Number.NaN;
+  const status = getErrorStatus(error);
   return (
     status === 503 ||
     status === 429 ||
@@ -130,7 +186,7 @@ function wait(milliseconds: number) {
 }
 
 async function generateWithAvailabilityRetry<T>(generate: (modelName: string) => Promise<T>) {
-  const retryDelays = [1500, 3000];
+  const retryDelays = [2000, 2000];
   let primaryFailure: unknown;
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -143,12 +199,12 @@ async function generateWithAvailabilityRetry<T>(generate: (modelName: string) =>
     }
   }
 
-  console.warn("Primary evaluation model remained unavailable after retries:", getErrorDetails(primaryFailure));
+  console.error("Primary evaluation model remained unavailable after retries:", primaryFailure);
   try {
     return await generate(fallbackModel);
   } catch (error) {
-    console.error("Fallback evaluation model failed after primary availability retries:", getErrorDetails(error));
-    throw new EvaluationServiceBusyError();
+    console.error("Fallback evaluation model failed after primary availability retries:", error);
+    throw new EvaluationServiceRetryError(error);
   }
 }
 
@@ -256,7 +312,10 @@ export async function POST(request: Request) {
 
   try {
     if (!apiKey) {
-      return NextResponse.json({ error: "Add an API key in Settings or configure GEMINI_API_KEY on the server." }, { status: 503 });
+      return NextResponse.json(
+        { error: "No AI API key is configured. Add a key in API Key settings or configure GEMINI_API_KEY on the server." },
+        { status: 503 },
+      );
     }
 
     let material: RequestMaterial;
@@ -365,11 +424,12 @@ export async function POST(request: Request) {
     return NextResponse.json(result);
   } catch (error) {
     console.error("Persona evaluation failed:", error);
-    if (error instanceof EvaluationServiceBusyError) {
-      return NextResponse.json({ error: busyMessage }, { status: 503 });
+    const providerError = error instanceof EvaluationServiceRetryError ? error.causeError : error;
+    if (providerError !== error) {
+      console.error("Last AI provider error after retries:", providerError);
     }
-    const detail = error instanceof Error ? error.message : "Unknown evaluation error.";
-    return NextResponse.json({ error: detail }, { status: 502 });
+    const failure = classifyEvaluationFailure(providerError);
+    return NextResponse.json({ error: failure.message }, { status: failure.status });
   } finally {
     if (uploadedFileName && apiKey) {
       try {
