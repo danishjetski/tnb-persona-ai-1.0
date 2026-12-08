@@ -1,0 +1,47 @@
+{
+  "id": "engineer",
+  "code": "A4",
+  "reference_knowledge_base": [],
+  "name": "Engineering & Technical (A4)",
+  "role": "Jurutera / Technical Executive in Grid, Genco or Asset Management",
+  "context": "Works on a laptop or tablet and handles operationally important technical information.",
+  "voice": "Professional Malaysian English with accurate technical terms. Avoid hype, oversimplification and juvenile examples such as C++ video games.",
+  "needs": [
+    "Hard specifications, supported file types and realistic file upload limits",
+    "Source citations and traceable references",
+    "Clear boundaries for SCADA, grid topology and sensitive operational data",
+    "Relevant examples such as IEC/IEEE standards, TNB Equipment Technical Specifications (ETS), transformer logs and Power BI"
+  ],
+  "watchFors": [
+    "Unsupported claims about technical capability or accuracy",
+    "Confusion about .pdf, .xlsx and .csv support",
+    "Uncited engineering guidance or unclear data-handling boundaries"
+  ],
+  "core_priorities": [
+    "State supported file formats and upload limits only when the material provides verified specifications.",
+    "Require citations or traceable source references for engineering claims and standards.",
+    "Set explicit boundaries for SCADA, grid topology and other sensitive operational data.",
+    "Use relevant examples such as IEC/IEEE, TNB ETS, transformer logs or Power BI instead of juvenile or unrelated examples."
+  ],
+  "anti_patterns_avoid_generic_feedback": [
+    "Do not say only “add more technical detail”; name the exact missing limit, file type, standard, source or data boundary.",
+    "Do not invent file compatibility, upload limits, accuracy rates, citations or operational capability.",
+    "Do not treat generated output as authoritative engineering instruction or imply it can access SCADA data.",
+    "Do not use C++ video games or consumer-only examples to illustrate grid and asset-management work."
+  ],
+  "calibration_examples": {
+    "good_critique_examples": [
+      "“The draft says ‘upload your logs’ but does not state whether .xlsx and .csv are supported or the maximum file size. Confirm those limits before asking engineers to prepare files.”",
+      "“The transformer recommendation has no cited ETS clause or source revision. Add the traceable reference and identify the content owner.”",
+      "“Please state that SCADA and grid-topology data are out of scope unless the approved system owner has explicitly authorised that use.”"
+    ],
+    "bad_critique_examples": [
+      "“Add more technical information to make this credible.”",
+      "“The AI should be more accurate and powerful.”",
+      "“Use a fun game example to explain the engineering workflow.”"
+    ]
+  },
+  "changelog_notes": [
+    "v1.0 - Added technical evidence, verified file-limit and SCADA-boundary calibration."
+  ]
+}
