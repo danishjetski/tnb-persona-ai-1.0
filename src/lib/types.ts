@@ -30,9 +30,32 @@ export interface EvaluationResult {
   executiveSummary: ExecutiveSummary;
 }
 
+export interface PersonaBriefGuidance {
+  personaId: PersonaId;
+  advice: string;
+  idealHook: string;
+  keyConsiderations: string[];
+}
+
+export interface PreDesignResult {
+  personaGuidance: PersonaBriefGuidance[];
+  preDesignBlueprint: PreDesignBlueprint;
+}
+
+export interface PreDesignBlueprint {
+  personaMustHaves: string[];
+  visualWireframeZones: {
+    label: string;
+    content: string;
+  }[];
+  readyToUseDraftCopy: string;
+  visualDesignerDirection: string;
+}
+
 export interface PersonaProfile {
   id: PersonaId;
   code?: string;
+  category?: string;
   name: string;
   role: string;
   context: string;
@@ -46,6 +69,7 @@ export interface PersonaProfile {
     bad_critique_examples: string[];
   };
   reference_knowledge_base: string[];
+  referenceDocuments: PersonaReferenceDocument[];
   changelog_notes: string[] | string;
 }
 
@@ -56,11 +80,9 @@ export interface PersonaKnowledgeSuggestions {
   suggested_bad_examples: string[];
 }
 
-export interface DemoPreset {
+export interface PersonaReferenceDocument {
   id: string;
-  title: string;
-  format: string;
-  description: string;
-  materialText: string;
-  result: EvaluationResult;
+  fileName: string;
+  uploadedAt: string;
+  extractedRules: string[];
 }

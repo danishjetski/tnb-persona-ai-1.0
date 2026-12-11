@@ -9,11 +9,13 @@ import {
   Plus,
   Save,
   Sparkles,
+  Trash2,
   Upload,
   X,
 } from "lucide-react";
-import { ChangeEvent, DragEvent, useEffect, useRef, useState } from "react";
-import type { PersonaKnowledgeSuggestions, PersonaProfile } from "@/lib/types";
+import { ChangeEvent, DragEvent, useEffect, useMemo, useRef, useState } from "react";
+import type { PersonaKnowledgeSuggestions, PersonaProfile, PersonaReferenceDocument } from "@/lib/types";
+import { PERSONA_CATEGORIES, defaultPersonaCategory, getPersonaCategory, sortPersonaCategories, sortPersonaProfiles } from "@/lib/persona-utils";
 
 type SuggestionBundle = PersonaKnowledgeSuggestions & { source_name: string };
 type SuggestionGroup = "priorities" | "good" | "bad";
@@ -24,10 +26,84 @@ type NewPersonaForm = {
   role: string;
   context: string;
   voice: string;
+  category: string;
+  priorities: string;
+  antiPatterns: string;
+  goodFeedbackExamples: string;
+  badFeedbackExamples: string;
 };
 
 const referenceAccept = ".xlsx,.xls,.csv,.docx,.pdf,.txt";
+const policyFileAccept = ".docx,.xlsx,.xls,.csv,.txt,.md";
 const maxReferenceBytes = 4 * 1024 * 1024;
+const defaultPersonaIds = new Set(["field-ops", "operations-control", "engineer", "customer-facing", "corporate"]);
+const customCategoryOption = "__create_category__";
+const noCategoryOption = "__no_category__";
+
+function CategoryField({
+  value,
+  categories,
+  onChange,
+}: {
+  value: string | undefined;
+  categories: string[];
+  onChange: (value: string | undefined) => void;
+}) {
+  const [customMode, setCustomMode] = useState(false);
+  const [customValue, setCustomValue] = useState("");
+
+  useEffect(() => {
+    if (value && !categories.includes(value)) {
+      setCustomMode(true);
+      setCustomValue(value);
+    } else if (value) {
+      setCustomMode(false);
+    }
+  }, [value, categories]);
+
+  return (
+    <div className="text-sm font-semibold text-slate-700">
+      Category / Filter Group
+      <select
+        value={customMode ? customCategoryOption : value || noCategoryOption}
+        onChange={(event) => {
+          if (event.target.value === customCategoryOption) {
+            setCustomMode(true);
+            setCustomValue("");
+            onChange(undefined);
+          } else if (event.target.value === noCategoryOption) {
+            setCustomMode(false);
+            setCustomValue("");
+            onChange(undefined);
+          } else {
+            setCustomMode(false);
+            setCustomValue("");
+            onChange(event.target.value);
+          }
+        }}
+        className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-normal"
+      >
+        <option value={noCategoryOption}>No category</option>
+        {categories.map((category) => <option key={category} value={category}>{category}</option>)}
+        <option value={customCategoryOption}>+ Create new category</option>
+      </select>
+      {customMode && (
+        <input
+          value={customValue}
+          onChange={(event) => {
+            const nextValue = event.target.value.slice(0, 120);
+            setCustomValue(nextValue);
+            onChange(nextValue.trim() || undefined);
+          }}
+          maxLength={120}
+          placeholder="Enter a category name"
+          className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-normal"
+          aria-label="Custom category name"
+        />
+      )}
+    </div>
+  );
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -65,14 +141,31 @@ function parsePersona(value: unknown): PersonaProfile {
     !isStringList(value.calibration_examples.good_critique_examples) ||
     !isStringList(value.calibration_examples.bad_critique_examples) ||
     !(value.reference_knowledge_base === undefined || isStringList(value.reference_knowledge_base)) ||
-    !(isStringList(value.changelog_notes) || typeof value.changelog_notes === "string")
+    !(value.referenceDocuments === undefined || (
+      Array.isArray(value.referenceDocuments) &&
+      value.referenceDocuments.every((document) =>
+        isRecord(document) &&
+        typeof document.id === "string" &&
+        typeof document.fileName === "string" &&
+        typeof document.uploadedAt === "string" &&
+        isStringList(document.extractedRules)
+      )
+    )) ||
+    !(isStringList(value.changelog_notes) || typeof value.changelog_notes === "string") ||
+    !(value.category === undefined || typeof value.category === "string")
   ) {
     throw new Error("The persona profile has an unexpected format. Check its JSON file.");
   }
 
   return {
     ...value,
+    category: typeof value.category === "string"
+      ? value.category
+      : typeof value.code === "string"
+        ? defaultPersonaCategory(value.code)
+        : undefined,
     reference_knowledge_base: value.reference_knowledge_base || [],
+    referenceDocuments: value.referenceDocuments || [],
   } as PersonaProfile;
 }
 
@@ -98,6 +191,10 @@ function parseSuggestions(value: unknown): SuggestionBundle {
 
 function cleanList(items: string[]) {
   return items.map((item) => item.trim()).filter(Boolean);
+}
+
+function textList(value: string) {
+  return cleanList(value.split(/\r?\n/));
 }
 
 function makeSelections(suggestions: SuggestionBundle): SuggestionSelections {
@@ -287,6 +384,8 @@ export default function PersonaStudio({
   const [adminToken, setAdminToken] = useState("");
   const [privacyConfirmed, setPrivacyConfirmed] = useState(false);
   const [referenceFile, setReferenceFile] = useState<File | null>(null);
+  const [policyFile, setPolicyFile] = useState<File | null>(null);
+  const [extractingPolicy, setExtractingPolicy] = useState(false);
   const [referenceSuggestions, setReferenceSuggestions] = useState<SuggestionBundle | null>(null);
   const [referenceSelections, setReferenceSelections] = useState<SuggestionSelections | null>(null);
   const [newFile, setNewFile] = useState<File | null>(null);
@@ -299,6 +398,11 @@ export default function PersonaStudio({
     role: "",
     context: "",
     voice: "Clear, respectful Malaysian English or Bahasa Melayu using relevant role terminology.",
+    category: "",
+    priorities: "",
+    antiPatterns: "",
+    goodFeedbackExamples: "",
+    badFeedbackExamples: "",
   });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const newFileInputRef = useRef<HTMLInputElement>(null);
@@ -320,7 +424,7 @@ export default function PersonaStudio({
           const detail = isRecord(data) && typeof data.error === "string" ? data.error : "Could not load persona profiles.";
           throw new Error(detail);
         }
-        const loadedProfiles = data.map((item) => parsePersona(item));
+        const loadedProfiles = sortPersonaProfiles(data.map((item) => parsePersona(item)));
         if (loadedProfiles.length === 0) throw new Error("Add at least one persona JSON file before opening Persona Studio.");
         setProfiles(loadedProfiles);
         onProfilesChange(loadedProfiles);
@@ -406,6 +510,28 @@ export default function PersonaStudio({
     if (candidate) acceptReferenceFile(candidate, target);
   }
 
+  function onPolicyFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const candidate = event.target.files?.[0];
+    if (candidate) {
+      const extension = candidate.name.split(".").pop()?.toLowerCase() || "";
+      if (!["docx", "xlsx", "xls", "csv", "txt", "md"].includes(extension)) {
+        setError("Choose a DOCX, XLSX, XLS, CSV, TXT or MD reference document.");
+      } else if (!candidate.size || candidate.size > maxReferenceBytes) {
+        setError("Reference documents must be non-empty and no larger than 4 MB.");
+      } else {
+        setPolicyFile(candidate);
+        setError("");
+      }
+    }
+    event.target.value = "";
+  }
+
+  function adminHeaders() {
+    const headers: Record<string, string> = {};
+    if (adminToken.trim()) headers["x-admin-token"] = adminToken.trim();
+    return headers;
+  }
+
   async function requestSuggestions(options: {
     personaName: string;
     personaRole: string;
@@ -421,9 +547,8 @@ export default function PersonaStudio({
     formData.set("personaVoice", options.personaVoice);
     formData.set("purpose", options.file ? "reference" : "starter");
     if (options.file) formData.set("file", options.file);
-    const headers: Record<string, string> = {};
+    const headers = adminHeaders();
     if (apiKey) headers["x-custom-api-key"] = apiKey;
-    if (adminToken.trim()) headers["x-admin-token"] = adminToken.trim();
     const response = await fetch("/api/personas/extract-knowledge", { method: "POST", headers, body: formData });
     const data: unknown = await response.json();
     if (!response.ok) {
@@ -433,6 +558,61 @@ export default function PersonaStudio({
       throw new Error(detail);
     }
     return parseSuggestions(data);
+  }
+
+  async function extractReferencePolicyRules() {
+    if (!profile || !policyFile) {
+      setError("Choose a reference document to extract policy rules.");
+      return;
+    }
+    if (!privacyConfirmed) {
+      setError("Confirm that the document is authorized and de-identified before extracting policy rules.");
+      return;
+    }
+    setExtractingPolicy(true);
+    setError("");
+    setMessage("");
+    try {
+      const formData = new FormData();
+      formData.set("file", policyFile);
+      formData.set("personaId", profile.id);
+      formData.set("personaName", profile.name);
+      formData.set("personaRole", profile.role);
+      const headers = adminHeaders();
+      if (apiKey) headers["x-custom-api-key"] = apiKey;
+      const response = await fetch("/api/personas/extract-doc", { method: "POST", headers, body: formData });
+      const data: unknown = await response.json();
+      if (!response.ok) {
+        const detail = isRecord(data) && typeof data.error === "string" ? data.error : "Could not extract reference policy rules.";
+        if (isApiKeyError(detail)) onApiKeyError();
+        throw new Error(sanitizeUserMessage(detail));
+      }
+      if (
+        !isRecord(data) ||
+        !isRecord(data.document) ||
+        typeof data.document.id !== "string" ||
+        typeof data.document.fileName !== "string" ||
+        typeof data.document.uploadedAt !== "string" ||
+        !isStringList(data.document.extractedRules) ||
+        data.document.extractedRules.length < 5 ||
+        data.document.extractedRules.length > 8
+      ) {
+        throw new Error("The document extraction route returned an invalid response.");
+      }
+      const document: PersonaReferenceDocument = {
+        id: data.document.id,
+        fileName: data.document.fileName,
+        uploadedAt: data.document.uploadedAt,
+        extractedRules: data.document.extractedRules,
+      };
+      updateProfile({ ...profile, referenceDocuments: [...profile.referenceDocuments, document] });
+      setPolicyFile(null);
+      setMessage("Reference rules were extracted and added to this persona. Save locally or export the JSON to keep them.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not extract reference policy rules.");
+    } finally {
+      setExtractingPolicy(false);
+    }
   }
 
   async function analyzeReferenceFile() {
@@ -540,15 +720,27 @@ export default function PersonaStudio({
   }
 
   function buildNewProfile(): PersonaProfile {
-    if (!newSuggestions || !newSelections) throw new Error("Generate and review the starter priorities and examples first.");
     const name = newPersona.name.trim();
     const code = newPersona.code.trim().toUpperCase();
     const id = makeSlug(name, code);
     if (!id) throw new Error("The persona name and code must produce a valid filename.");
     if (profiles.some((item) => item.id === id)) throw new Error("A persona with this name and code already exists.");
-    const selected = selectedSuggestions(newSuggestions, newSelections);
-    if (!selected.priorities.length || selected.good.length < 2 || !selected.bad.length) {
-      throw new Error("Select at least one priority, two good examples and one bad example to create the persona.");
+    const suggested = newSuggestions && newSelections ? selectedSuggestions(newSuggestions, newSelections) : null;
+    const priorities = mergeUnique(textList(newPersona.priorities), suggested?.priorities || []);
+    const antiPatterns = textList(newPersona.antiPatterns);
+    const goodExamples = mergeUnique(textList(newPersona.goodFeedbackExamples), suggested?.good || []);
+    const badExamples = mergeUnique(textList(newPersona.badFeedbackExamples), suggested?.bad || []);
+    if (!priorities.length || !antiPatterns.length || goodExamples.length < 2 || badExamples.length < 2) {
+      throw new Error("Add at least one core priority and anti-pattern, plus two good and two bad feedback examples, or generate examples with AI.");
+    }
+    if (
+      priorities.length > 30 ||
+      antiPatterns.length > 30 ||
+      goodExamples.length > 20 ||
+      badExamples.length > 20 ||
+      [...priorities, ...antiPatterns, ...goodExamples, ...badExamples].some((item) => item.length > 800)
+    ) {
+      throw new Error("Use at most 30 priorities and anti-patterns, 20 good and bad examples each, and 800 characters per item.");
     }
     return {
       id,
@@ -557,15 +749,17 @@ export default function PersonaStudio({
       role: newPersona.role.trim(),
       context: newPersona.context.trim(),
       voice: newPersona.voice.trim(),
-      needs: selected.priorities,
-      watchFors: [],
-      core_priorities: selected.priorities,
-      anti_patterns_avoid_generic_feedback: selected.bad.map((item) => `Avoid feedback like: ${item}`),
+      ...(newPersona.category.trim() ? { category: newPersona.category.trim() } : {}),
+      needs: priorities,
+      watchFors: antiPatterns,
+      core_priorities: priorities,
+      anti_patterns_avoid_generic_feedback: antiPatterns,
       calibration_examples: {
-        good_critique_examples: selected.good,
-        bad_critique_examples: selected.bad,
+        good_critique_examples: goodExamples,
+        bad_critique_examples: badExamples,
       },
-      reference_knowledge_base: [`${newSuggestions.source_name}: ${newSuggestions.extracted_summary}`],
+      reference_knowledge_base: newSuggestions ? [`${newSuggestions.source_name}: ${newSuggestions.extracted_summary}`] : [],
+      referenceDocuments: [],
       changelog_notes: [],
     };
   }
@@ -578,17 +772,27 @@ export default function PersonaStudio({
       const newProfile = buildNewProfile();
       const response = await fetch("/api/personas", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...adminHeaders() },
         body: JSON.stringify({ create: true, profile: newProfile, updateNote: newNote.trim() }),
       });
       const data: unknown = await response.json();
       if (!response.ok) {
         const detail = isRecord(data) && typeof data.error === "string" ? data.error : "Could not create this persona.";
+        if (response.status === 403 && detail.includes("only be saved from localhost")) {
+          const exported = {
+            ...newProfile,
+            changelog_notes: [`${new Date().toISOString().slice(0, 10)} - ${newNote.trim()}`],
+          };
+          saveDownload(exported);
+          setMessageIsError(false);
+          setMessage("This deployment cannot save persona files. The JSON was exported; add it to src/personas and redeploy.");
+          return;
+        }
         throw new Error(detail);
       }
       if (!isRecord(data) || typeof data.message !== "string") throw new Error("The create route returned an unexpected response.");
       const saved = parsePersona(data.persona);
-      const updatedProfiles = [...profiles, saved].sort((left, right) => left.name.localeCompare(right.name));
+      const updatedProfiles = sortPersonaProfiles([...profiles, saved]);
       setProfiles(updatedProfiles);
       onProfilesChange(updatedProfiles);
       draftsRef.current[saved.id] = { profile: saved, updateNote: "" };
@@ -599,7 +803,18 @@ export default function PersonaStudio({
       setShowNewPersona(false);
       setMessageIsError(false);
       setMessage(data.message);
-      setNewPersona({ name: "", code: "", role: "", context: "", voice: "Clear, respectful Malaysian English or Bahasa Melayu using relevant role terminology." });
+      setNewPersona({
+        name: "",
+        code: "",
+        role: "",
+        context: "",
+        voice: "Clear, respectful Malaysian English or Bahasa Melayu using relevant role terminology.",
+        category: "",
+        priorities: "",
+        antiPatterns: "",
+        goodFeedbackExamples: "",
+        badFeedbackExamples: "",
+      });
       setNewFile(null);
       setNewSuggestions(null);
       setNewSelections(null);
@@ -668,17 +883,29 @@ export default function PersonaStudio({
     try {
       const response = await fetch("/api/personas", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...adminHeaders() },
         body: JSON.stringify({ profile: updated, updateNote: updateNote.trim() }),
       });
       const data: unknown = await response.json();
       if (!response.ok) {
         const detail = isRecord(data) && typeof data.error === "string" ? data.error : "Could not save this persona.";
+        if (response.status === 403 && detail.includes("only be saved from localhost")) {
+          saveDownload({
+            ...updated,
+            changelog_notes: [
+              ...(Array.isArray(updated.changelog_notes) ? updated.changelog_notes : [updated.changelog_notes]),
+              `${new Date().toISOString().slice(0, 10)} - ${updateNote.trim()}`,
+            ].slice(-30),
+          });
+          setMessageIsError(false);
+          setMessage("This deployment cannot save persona files. Updated JSON was exported; commit it to src/personas and redeploy.");
+          return;
+        }
         throw new Error(detail);
       }
       if (!isRecord(data) || typeof data.message !== "string") throw new Error("The save route returned an unexpected response.");
       const savedProfile = parsePersona(data.persona);
-      const updatedProfiles = profiles.map((item) => item.id === savedProfile.id ? savedProfile : item);
+      const updatedProfiles = sortPersonaProfiles(profiles.map((item) => item.id === savedProfile.id ? savedProfile : item));
       setProfiles(updatedProfiles);
       onProfilesChange(updatedProfiles);
       setProfile(savedProfile);
@@ -716,6 +943,53 @@ export default function PersonaStudio({
       setError(reason instanceof Error ? reason.message : "Could not export this persona.");
     }
   }
+
+  async function deleteCustomPersona() {
+    if (!profile || defaultPersonaIds.has(profile.id)) return;
+    if (!window.confirm(`Delete the custom persona “${profile.name}”? This cannot be undone.`)) return;
+    setSaving(true);
+    setError("");
+    setMessage("");
+    try {
+      const response = await fetch("/api/personas", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", ...adminHeaders() },
+        body: JSON.stringify({ id: profile.id }),
+      });
+      const data: unknown = await response.json();
+      if (!response.ok) {
+        const detail = isRecord(data) && typeof data.error === "string" ? data.error : "Could not delete this persona.";
+        throw new Error(detail);
+      }
+      const updatedProfiles = sortPersonaProfiles(profiles.filter((item) => item.id !== profile.id));
+      delete draftsRef.current[profile.id];
+      setProfiles(updatedProfiles);
+      onProfilesChange(updatedProfiles);
+      const next = updatedProfiles[0] || null;
+      selectedIdRef.current = next?.id || "";
+      setSelectedId(next?.id || "");
+      setProfile(next);
+      setUpdateNote("");
+      setMessageIsError(false);
+      setMessage("Custom persona deleted.");
+    } catch (reason) {
+      setMessageIsError(true);
+      setError(reason instanceof Error ? reason.message : "Could not delete this persona.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const categoryOptions = useMemo(
+    () => sortPersonaCategories([
+      ...PERSONA_CATEGORIES,
+      ...profiles.flatMap((item) => {
+        const category = getPersonaCategory(item);
+        return category ? [category] : [];
+      }),
+    ]),
+    [profiles],
+  );
 
   if (!open) return null;
 
@@ -792,9 +1066,14 @@ export default function PersonaStudio({
                   <input value={newPersona.name} onChange={(event) => setNewField("name", event.target.value)} maxLength={100} placeholder="Generation Plant Ops" className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-normal" />
                 </label>
                 <label className="text-sm font-semibold text-slate-700">
-                  Persona code
+                  Persona code (master survey)
                   <input value={newPersona.code} onChange={(event) => setNewField("code", event.target.value)} maxLength={20} placeholder="A2" className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-normal" />
                 </label>
+                <CategoryField
+                  value={newPersona.category || undefined}
+                  categories={categoryOptions}
+                  onChange={(category) => setNewField("category", category || "")}
+                />
                 <label className="text-sm font-semibold text-slate-700 md:col-span-2">
                   Role & division
                   <input value={newPersona.role} onChange={(event) => setNewField("role", event.target.value)} maxLength={500} placeholder="Shift Engineer / Technician at Power Station" className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-normal" />
@@ -806,6 +1085,22 @@ export default function PersonaStudio({
                 <label className="text-sm font-semibold text-slate-700 md:col-span-2">
                   Authentic language & tone
                   <textarea rows={2} value={newPersona.voice} onChange={(event) => setNewField("voice", event.target.value)} maxLength={1500} placeholder="Direct Malaysian English + relevant plant terminology..." className="mt-1.5 w-full resize-y rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-normal" />
+                </label>
+                <label className="text-sm font-semibold text-slate-700">
+                  Core priorities (one per line)
+                  <textarea rows={4} value={newPersona.priorities} onChange={(event) => setNewField("priorities", event.target.value)} maxLength={8000} placeholder="What must this audience know or be able to do?" className="mt-1.5 w-full resize-y rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-normal" />
+                </label>
+                <label className="text-sm font-semibold text-slate-700">
+                  Anti-patterns (one per line)
+                  <textarea rows={4} value={newPersona.antiPatterns} onChange={(event) => setNewField("antiPatterns", event.target.value)} maxLength={8000} placeholder="What generic, risky or unhelpful advice should be avoided?" className="mt-1.5 w-full resize-y rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-normal" />
+                </label>
+                <label className="text-sm font-semibold text-slate-700">
+                  Good Feedback Examples (one per line)
+                  <textarea rows={4} value={newPersona.goodFeedbackExamples} onChange={(event) => setNewField("goodFeedbackExamples", event.target.value)} maxLength={8000} placeholder="Specific, realistic feedback in this persona's voice." className="mt-1.5 w-full resize-y rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-normal" />
+                </label>
+                <label className="text-sm font-semibold text-slate-700">
+                  Bad Feedback Examples (one per line)
+                  <textarea rows={4} value={newPersona.badFeedbackExamples} onChange={(event) => setNewField("badFeedbackExamples", event.target.value)} maxLength={8000} placeholder="Robotic, generic, or off-character feedback not to repeat." className="mt-1.5 w-full resize-y rounded-lg border border-slate-300 bg-white px-3 py-2.5 font-normal" />
                 </label>
               </div>
 
@@ -841,14 +1136,10 @@ export default function PersonaStudio({
                   {generating ? <LoaderCircle size={16} className="animate-spin" /> : <Sparkles size={16} />}
                   {newFile ? "Analyze Seed Document & Draft Rules" : "Auto-Generate Starter Priorities & Examples"}
                 </button>
-                {newSuggestions && (
-                  <>
-                    <button type="button" onClick={exportNewPersona} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"><Download size={16} /> Export JSON</button>
-                    <button type="button" onClick={createPersona} disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-crimson px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#B91C1C] disabled:opacity-60">
-                      {saving ? <LoaderCircle size={16} className="animate-spin" /> : <Plus size={16} />} Create Persona
-                    </button>
-                  </>
-                )}
+                <button type="button" onClick={exportNewPersona} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"><Download size={16} /> Export JSON</button>
+                <button type="button" onClick={createPersona} disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-crimson px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#B91C1C] disabled:opacity-60">
+                  {saving ? <LoaderCircle size={16} className="animate-spin" /> : <Plus size={16} />} Add New Persona
+                </button>
               </div>
               {newSuggestions && newSelections && (
                 <SuggestionReview
@@ -867,10 +1158,34 @@ export default function PersonaStudio({
           {!loading && !showNewPersona && profile && (
             <>
               <div className="rounded-xl border border-blue-100 bg-blue-50 p-5">
-                <h3 className="font-bold text-blue-950">{profileLabel(profile)}</h3>
-                <p className="mt-1 text-sm text-blue-900">{profile.role}</p>
-                <p className="mt-2 text-sm leading-5 text-slate-600">{profile.context}</p>
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <h3 className="font-bold text-blue-950">{profileLabel(profile)}</h3>
+                    <p className="mt-1 text-sm text-blue-900">{profile.role}</p>
+                    <p className="mt-2 text-sm leading-5 text-slate-600">{profile.context}</p>
+                  </div>
+                  {!defaultPersonaIds.has(profile.id) && (
+                    <button
+                      type="button"
+                      onClick={deleteCustomPersona}
+                      disabled={saving}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                    >
+                      <Trash2 size={14} /> Delete custom persona
+                    </button>
+                  )}
+                </div>
               </div>
+
+              <section className="rounded-xl border border-slate-200 bg-white p-5">
+                <CategoryField
+                  key={profile.id}
+                  value={profile.category || getPersonaCategory(profile)}
+                  categories={categoryOptions}
+                  onChange={(category) => updateProfile({ ...profile, category })}
+                />
+                <p className="mt-2 text-xs leading-5 text-slate-500">The category determines which audience filter includes this persona on the evaluation screen.</p>
+              </section>
 
               <section className="rounded-xl border border-blue-200 bg-blue-50/50 p-5 sm:p-6">
                 <div className="flex items-start gap-3">
@@ -917,6 +1232,61 @@ export default function PersonaStudio({
                     onApply={mergeReferenceSuggestions}
                   />
                 )}
+
+                <div className="mt-5 rounded-xl border border-blue-100 bg-white p-4">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-bold text-slate-800">Reference policy documents</h4>
+                      <p className="mt-1 text-xs leading-5 text-slate-500">Extracted rules are attached to this persona and included in both evaluation modes after you save or export.</p>
+                      <p className="mt-1 truncate text-xs font-medium text-blue-800">{policyFile?.name || "DOCX, XLSX, XLS, CSV, TXT or MD · max 4 MB"}</p>
+                    </div>
+                    <div className="flex shrink-0 gap-2">
+                      <input type="file" accept={policyFileAccept} className="sr-only" id="persona-policy-file" onChange={onPolicyFileChange} />
+                      <label htmlFor="persona-policy-file" className="cursor-pointer rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Choose file</label>
+                      <button
+                        type="button"
+                        onClick={extractReferencePolicyRules}
+                        disabled={!policyFile || extractingPolicy}
+                        className="inline-flex items-center gap-2 rounded-lg bg-[#1E3A8A] px-3 py-2 text-xs font-semibold text-white hover:bg-blue-950 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {extractingPolicy ? <LoaderCircle size={14} className="animate-spin" /> : <Sparkles size={14} />}
+                        Extract Rules
+                      </button>
+                    </div>
+                  </div>
+                  {profile.referenceDocuments.length ? (
+                    <ul className="mt-4 space-y-3">
+                      {profile.referenceDocuments.map((document) => (
+                        <li key={document.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <span className="inline-flex max-w-full items-center truncate rounded-full bg-blue-100 px-2.5 py-1 text-xs font-semibold text-blue-900">{document.fileName}</span>
+                              <p className="mt-1 text-[11px] text-slate-500">Added {new Date(document.uploadedAt).toLocaleDateString()}</p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => updateProfile({
+                                ...profile,
+                                referenceDocuments: profile.referenceDocuments.filter((item) => item.id !== document.id),
+                              })}
+                              className="shrink-0 rounded-md p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-700"
+                              aria-label={`Remove ${document.fileName}`}
+                            >
+                              <Trash2 size={15} />
+                            </button>
+                          </div>
+                          <ul className="mt-3 space-y-1.5">
+                            {document.extractedRules.map((rule, index) => (
+                              <li key={`${document.id}-${index}`} className="flex gap-2 text-xs leading-5 text-slate-600">
+                                <span className="font-bold text-blue-700">•</span><span>{rule}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : <p className="mt-3 text-xs text-slate-500">No reference policy documents attached.</p>}
+                </div>
 
                 <div className="mt-5">
                   <h4 className="text-xs font-bold uppercase tracking-wide text-slate-700">Saved reference knowledge</h4>

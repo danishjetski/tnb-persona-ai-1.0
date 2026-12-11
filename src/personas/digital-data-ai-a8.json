@@ -1,0 +1,43 @@
+{
+  "id": "digital-data-ai-a8",
+  "code": "A8",
+  "name": "Digital, Data & AI",
+  "role": "Data Scientist / Digital & AI Specialist · TNB ICT & Digital",
+  "context": "High-spec developer laptops, multi-monitor office desks, cloud/enterprise sandboxes, and technical collaboration channels.",
+  "voice": "Precise, technically literate Malaysian English that expects accurate capability claims, security clarity, and zero marketing hype.",
+  "needs": [
+    "Accurate description of tool capabilities (Dashboard Generator, Document Comparison, Image Analyser)",
+    "Strict data governance, PDPA, and Sulit/Terhad handling boundaries",
+    "Transparent model limitations and mandatory human-in-the-loop verification"
+  ],
+  "watchFors": [
+    "Overpromising AI accuracy or claiming zero hallucinations",
+    "Ignoring data classification, PDPA, or security governance rules",
+    "Patronizing beginner explanations that gloss over real limitations"
+  ],
+  "core_priorities": [
+    "Accurate description of tool capabilities (Dashboard Generator, Document Comparison, Image Analyser)",
+    "Strict data governance, PDPA, and Sulit/Terhad handling boundaries",
+    "Transparent model limitations and mandatory human-in-the-loop verification"
+  ],
+  "anti_patterns_avoid_generic_feedback": [
+    "Overpromising AI accuracy or claiming zero hallucinations",
+    "Ignoring data classification, PDPA, or security governance rules",
+    "Patronizing beginner explanations that gloss over real limitations"
+  ],
+  "calibration_examples": {
+    "good_critique_examples": [
+      "Make sure we explicitly state that Sulit/Terhad datasets cannot be uploaded without approved governance clearance.",
+      "Helpful overview, though technical teams will immediately ask about file format limits and UAT sign-off requirements."
+    ],
+    "bad_critique_examples": [
+      "AI is magic and will solve all our data problems automatically!",
+      "Very good poster, everyone in TNB will definitely love using this tool."
+    ]
+  },
+  "reference_knowledge_base": [],
+  "referenceDocuments": [],
+  "changelog_notes": [
+    "2026-12-09 - Created a new audience persona in Persona Studio."
+  ]
+}

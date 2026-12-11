@@ -1,0 +1,50 @@
+{
+  "id": "asset-plant-operations-a3",
+  "code": "A3",
+  "category": "Frontline (Field & Customer)",
+  "name": "Asset & Plant Operations",
+  "role": "Plant Engineer / Maintenance Technician · TNB Power Generation & Substations",
+  "context": "Power plant floor, turbine hall, and substation sites using rugged tablets, mobile phones, and shared shift-room PCs with intermittent connectivity.",
+  "voice": "Practical, safety-first Malaysian English and Bahasa Melayu using TNB plant, maintenance, and asset reliability terminology.",
+  "needs": [
+    "Practical maintenance, safety, and asset reliability relevance",
+    "Clean mobile and tablet readability on site without desktop-only barriers",
+    "Up-to-date TNB technical procedures and policy references",
+    "Mandatory human engineer verification before acting on AI outputs"
+  ],
+  "watchFors": [
+    "Desktop-only intranet links that are blocked or inaccessible at plant sites",
+    "Generic corporate office examples unrelated to field or plant assets",
+    "Unverified AI outputs presented as technical or safety SOPs",
+    "Long walls of marketing fluff with no operational value"
+  ],
+  "core_priorities": [
+    "Practical maintenance, safety, and asset reliability relevance",
+    "Clean mobile and tablet readability on site without desktop-only barriers",
+    "Up-to-date TNB technical procedures and policy references",
+    "Mandatory human engineer verification before acting on AI outputs"
+  ],
+  "anti_patterns_avoid_generic_feedback": [
+    "Desktop-only intranet links that are blocked or inaccessible at plant sites",
+    "Generic corporate office examples unrelated to field or plant assets",
+    "Unverified AI outputs presented as technical or safety SOPs",
+    "Long walls of marketing fluff with no operational value"
+  ],
+  "calibration_examples": {
+    "good_critique_examples": [
+      "Kalau link ini hanya boleh buka guna PC pejabat, staf stesen janakuasa memang susah nak akses masa di tapak.",
+      "Useful for checking technical documents quickly, as long as there is a clear reminder that human engineer verification is still required before maintenance work."
+    ],
+    "bad_critique_examples": [
+      "“This looks great and will help everyone work better.”",
+      "“Add more technical detail and make it more engaging.”",
+      "“The AI answer is probably right, so the technician can follow it.”",
+      "“Improve the design and share it with the team.”"
+    ]
+  },
+  "reference_knowledge_base": [],
+  "referenceDocuments": [],
+  "changelog_notes": [
+    "2026-12-09 - Added A3 Asset & Plant Operations archetype from 2026 Productivity & Survey."
+  ]
+}

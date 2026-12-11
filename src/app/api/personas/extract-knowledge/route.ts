@@ -1,8 +1,8 @@
-import { timingSafeEqual } from "node:crypto";
 import { GoogleGenAI, Type } from "@google/genai";
 import mammoth from "mammoth";
 import * as XLSX from "xlsx";
 import { NextResponse } from "next/server";
+import { isAuthorizedPersonaAdmin } from "@/lib/persona-admin";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -22,27 +22,6 @@ const responseSchema = {
   },
   required: ["extracted_summary", "suggested_priorities", "suggested_good_examples", "suggested_bad_examples"],
 };
-
-function isLocalRequest(request: Request) {
-  if (process.env.NODE_ENV !== "development") return false;
-  const host = request.headers.get("host");
-  if (!host) return false;
-  try {
-    const hostname = new URL(`http://${host}`).hostname;
-    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
-  } catch {
-    return false;
-  }
-}
-
-function hasValidAdminToken(request: Request) {
-  const configuredToken = process.env.PERSONA_ADMIN_TOKEN;
-  if (!configuredToken) return isLocalRequest(request);
-  const providedToken = request.headers.get("x-admin-token") || "";
-  const expected = Buffer.from(configuredToken);
-  const received = Buffer.from(providedToken);
-  return expected.length === received.length && timingSafeEqual(expected, received);
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -74,7 +53,7 @@ function workbookToText(buffer: Buffer) {
 
 export async function POST(request: Request) {
   try {
-    if (!hasValidAdminToken(request)) {
+    if (!isAuthorizedPersonaAdmin(request)) {
       return NextResponse.json({ error: "Persona document analysis requires a valid admin token. Configure PERSONA_ADMIN_TOKEN on hosted deployments." }, { status: 403 });
     }
 

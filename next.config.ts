@@ -10,6 +10,7 @@ const nextConfig: NextConfig = {
   outputFileTracingIncludes: {
     "/api/evaluate": ["./src/personas/*.json"],
     "/api/personas": ["./src/personas/*.json"],
+    "/api/personas/extract-doc": ["./src/personas/*.json"],
   },
 };
 

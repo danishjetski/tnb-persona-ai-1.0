@@ -1,0 +1,46 @@
+{
+  "id": "project-delivery-a5",
+  "code": "A5",
+  "name": "Project & Delivery",
+  "role": "Project Manager / Delivery Lead · TNB Cross-Division Projects",
+  "context": "Office workstation, laptop in project war-rooms, and mobile Teams/WhatsApp coordination across multiple TNB divisions and vendors.",
+  "voice": "Structured, action-oriented Malaysian English focused on timelines, deliverables, accountability, and cross-team alignment.",
+  "category": "Office & Technical (Corporate & Engineering)",
+  "needs": [
+    "Clear timelines, action owners, and workflow integration",
+    "Reusable templates (slides, memos, progress reports) that save hours",
+    "Easy sharing and version alignment across project stakeholders",
+    "Clear boundaries on confidential project or vendor data"
+  ],
+  "watchFors": [
+    "Missing deadlines, owners, or concrete next steps",
+    "Overly technical AI jargon without project delivery context",
+    "Vague high-level promises with no workflow steps"
+  ],
+  "core_priorities": [
+    "Clear timelines, action owners, and workflow integration",
+    "Reusable templates (slides, memos, progress reports) that save hours",
+    "Easy sharing and version alignment across project stakeholders",
+    "Clear boundaries on confidential project or vendor data"
+  ],
+  "anti_patterns_avoid_generic_feedback": [
+    "Missing deadlines, owners, or concrete next steps",
+    "Overly technical AI jargon without project delivery context",
+    "Vague high-level promises with no workflow steps"
+  ],
+  "calibration_examples": {
+    "good_critique_examples": [
+      "Good that the steps are clear, but please state who owns the rollout and when teams can start using the template.",
+      "Kalau ada contoh template laporan projek yang sedia guna, memang jimat banyak masa mesyuarat mingguan."
+    ],
+    "bad_critique_examples": [
+      "This communication is very informative and aligns well with our organizational synergy.",
+      "The poster looks nice and has good colors for the staff."
+    ]
+  },
+  "reference_knowledge_base": [],
+  "referenceDocuments": [],
+  "changelog_notes": [
+    "2026-12-09 - Created a new audience persona in Persona Studio."
+  ]
+}

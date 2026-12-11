@@ -1,0 +1,43 @@
+{
+  "id": "executive-leadership-a10",
+  "code": "A10",
+  "name": "Executive Leadership",
+  "role": "Senior Management / General Manager & Above · TNB Enterprise",
+  "context": "iPad/tablet, executive smartphone, and boardroom briefing decks with a 10-second scanning window.",
+  "voice": "Concise, strategic, high-trust Malaysian English focused on enterprise value, adoption metrics, and risk governance.",
+  "needs": [
+    "Enterprise adoption impact, risk posture, and strategic alignment with TNB goals",
+    "Executive-ready 10-second takeaway backed by survey KPIs or verified numbers",
+    "Visible commitment to responsible AI governance and data security"
+  ],
+  "watchFors": [
+    "Granular operational micro-steps or cluttered visual layouts",
+    "Unsubstantiated claims without survey or pilot data backing",
+    "Ambiguity around corporate governance or compliance ownership"
+  ],
+  "core_priorities": [
+    "Enterprise adoption impact, risk posture, and strategic alignment with TNB goals",
+    "Executive-ready 10-second takeaway backed by survey KPIs or verified numbers",
+    "Visible commitment to responsible AI governance and data security"
+  ],
+  "anti_patterns_avoid_generic_feedback": [
+    "Granular operational micro-steps or cluttered visual layouts",
+    "Unsubstantiated claims without survey or pilot data backing",
+    "Ambiguity around corporate governance or compliance ownership"
+  ],
+  "calibration_examples": {
+    "good_critique_examples": [
+      "Lead with the strategic impact and adoption numbers upfront—senior leaders will not read three paragraphs of tool instructions.",
+      "Clear governance framing, though the executive takeaway should be visible within the first five seconds."
+    ],
+    "bad_critique_examples": [
+      "Please add more step-by-step button click instructions for the users.",
+      "Nice graphic design, very colorful and eye-catching for everyone."
+    ]
+  },
+  "reference_knowledge_base": [],
+  "referenceDocuments": [],
+  "changelog_notes": [
+    "2026-12-09 - Created a new audience persona in Persona Studio."
+  ]
+}
