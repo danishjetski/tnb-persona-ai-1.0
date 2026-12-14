@@ -44,20 +44,21 @@ function createResponseSchema(validPersonaIds: PersonaId[]) {
           type: Type.OBJECT,
           properties: {
             personaId: { type: Type.STRING, enum: validPersonaIds },
+            immediateReaction: { type: Type.STRING },
+            whatWorks: stringArray,
+            whatFails: stringArray,
+            timestampedObservations: stringArray,
+            idealHook: { type: Type.STRING },
+            mustHaves: stringArray,
+            avoid: stringArray,
             hitScore: {
               type: Type.NUMBER,
               minimum: 1,
               maximum: 10,
-              description: "A score from 1.0 to 10.0, using the requested scoring precision.",
+              description: "A score from 1.0 to 10.0, assigned only after considering the persona priorities and the evidence above.",
             },
-            immediateReaction: { type: Type.STRING },
-            whatWorks: stringArray,
-            whatFails: stringArray,
-            idealHook: { type: Type.STRING },
-            mustHaves: stringArray,
-            avoid: stringArray,
           },
-          required: ["personaId", "hitScore", "immediateReaction", "whatWorks", "whatFails", "idealHook", "mustHaves", "avoid"],
+          required: ["personaId", "immediateReaction", "whatWorks", "whatFails", "timestampedObservations", "idealHook", "mustHaves", "avoid", "hitScore"],
         },
       },
       executiveSummary: {
@@ -99,8 +100,8 @@ function createPreDesignResponseSchema(personaIds: PersonaId[]) {
           personaMustHaves: stringArray,
           visualWireframeZones: {
             type: Type.ARRAY,
-            minItems: 4,
-            maxItems: 4,
+            minItems: 3,
+            maxItems: 8,
             items: {
               type: Type.OBJECT,
               properties: {
@@ -124,6 +125,10 @@ type RequestMaterial = {
   text?: string;
   brief?: string;
   format?: string;
+  targetVideoDurationSeconds?: number;
+  detectedDurationSeconds?: number;
+  startTimeSeconds?: number;
+  endTimeSeconds?: number;
   selectedPersonaIds?: PersonaId[];
   fileUri?: string;
   fileName?: string;
@@ -278,6 +283,7 @@ function validateEvaluation(value: unknown, scoringPrecision: ScoringPrecision, 
     const personaId = validPersonaIds.find((id) => id === entry.personaId);
     const whatWorks = readStringArray(entry.whatWorks);
     const whatFails = readStringArray(entry.whatFails);
+    const timestampedObservations = readStringArray(entry.timestampedObservations);
     const mustHaves = readStringArray(entry.mustHaves);
     const avoid = readStringArray(entry.avoid);
     if (
@@ -290,6 +296,7 @@ function validateEvaluation(value: unknown, scoringPrecision: ScoringPrecision, 
       typeof entry.idealHook !== "string" ||
       !whatWorks ||
       !whatFails ||
+      !timestampedObservations ||
       !mustHaves ||
       !avoid
     ) {
@@ -303,6 +310,7 @@ function validateEvaluation(value: unknown, scoringPrecision: ScoringPrecision, 
       immediateReaction: entry.immediateReaction,
       whatWorks,
       whatFails,
+      timestampedObservations,
       idealHook: entry.idealHook,
       mustHaves,
       avoid,
@@ -324,13 +332,15 @@ function validateEvaluation(value: unknown, scoringPrecision: ScoringPrecision, 
     throw new Error("Gemini returned an incomplete executive summary.");
   }
 
-  const average = Number((evaluations.reduce((total, item) => total + item.hitScore, 0) / evaluations.length).toFixed(1));
+  const avg = evaluations.length
+    ? Number((evaluations.reduce((sum, persona) => sum + Number(persona.hitScore || 0), 0) / evaluations.length).toFixed(1))
+    : 0;
   const readinessStatus: ReadinessStatus =
-    average >= 7.5 ? "Ready to Publish" : average >= 5.5 ? "Minor Revisions Needed" : "Revise Before Circulation";
+    avg >= 7.5 ? "Ready to Publish" : avg >= 5.5 ? "Minor Revisions Needed" : "Revise Before Circulation";
   return {
     evaluations,
     executiveSummary: {
-      overallHitScore: average,
+      overallHitScore: avg,
       readinessStatus,
       strengths,
       criticalBlockers,
@@ -380,7 +390,8 @@ function validatePreDesignResult(value: unknown, selectedPersonaIds: PersonaId[]
     return { label: zone.label, content: zone.content };
   });
   if (
-    visualWireframeZones.length !== 4 ||
+    visualWireframeZones.length < 3 ||
+    visualWireframeZones.length > 8 ||
     typeof rawBlueprint.readyToUseDraftCopy !== "string" ||
     !rawBlueprint.readyToUseDraftCopy.trim() ||
     typeof rawBlueprint.visualDesignerDirection !== "string" ||
@@ -403,16 +414,34 @@ function getPrompt(material: RequestMaterial, personas: PersonaProfile[]) {
     material.scoringPrecision === "half"
       ? "Score every persona from 1.0 to 10.0 using only 0.5 increments (for example 6.5, 7.0 or 7.5)."
       : "CRITICAL SCORING RULE: Score each persona on a 1.0 to 10.0 scale using true 1-decimal precision (e.g., 6.3, 7.8, 5.4, 8.2). Do NOT round scores to .0 or .5 multiples.";
+  const anchoredScoringRubric = `Use this shared 1–10 anchored scoring rubric for every persona:
+9.0–10.0 — Ready for enterprise release: clear hook, strong role relevance, and no material governance or clarity gaps.
+7.0–8.9 — Strong and effective for this role: minor polish is needed, such as pacing or a small disclaimer.
+5.0–6.9 — Core message works, but notable role-specific gaps remain, such as missing governance/branding, an unclear CTA, or partial relevance.
+3.0–4.9 — Weak fit or major blockers for this persona's daily workflow.
+1.0–2.9 — Irrelevant or unusable for this persona.
+Before assigning hitScore, explicitly compare the material against this persona's core_priorities, anti_patterns, needs, watchFors and reference policy rules. Resolve whatWorks and whatFails evidence first, then choose the most defensible score band and a precise 1-decimal value. Do not score from general communication quality alone.`;
   const format = material.format || "Poster / Banner";
   const isVideoFormat = /video|promo/i.test(format);
   const isMessageFormat = /whatsapp|email/i.test(format);
+  const targetDuration = Number.isFinite(material.targetVideoDurationSeconds)
+    ? Math.max(5, Math.floor(material.targetVideoDurationSeconds as number))
+    : 30;
+  const beatCount = targetDuration <= 15 ? 3 : targetDuration <= 30 ? 4 : targetDuration <= 60 ? 6 : targetDuration <= 150 ? 7 : 8;
+  const storyboardBeats = Array.from({ length: beatCount }, (_, index) => {
+    const start = Math.floor(targetDuration * index / beatCount);
+    const end = index === beatCount - 1 ? targetDuration : Math.floor(targetDuration * (index + 1) / beatCount);
+    const label = index === 0
+      ? "Attention Hook"
+      : index === beatCount - 1
+        ? "Direct Access CTA & Governance/UAT Disclaimer"
+        : index === beatCount - 2
+          ? "Solution & 3-Step Demo"
+          : "Supporting Context";
+    return `${index + 1}. “${start}–${end}s: ${label}”`;
+  }).join("\n");
   const briefFormatInstructions = isVideoFormat
-    ? `Create exactly four storyboard zones in this order and use these exact labels:
-1. “0–3s: Attention Hook” — describe a strong opening visual and bold on-screen hook.
-2. “3–10s: Workplace Problem / Context” — a relatable, evidence-based TNB workplace situation.
-3. “10–25s: Solution & 3-Step Demo” — show the solution and three concise visible actions, suitable for screen recording.
-4. “25–30s: Direct Access CTA & Governance/UAT Disclaimer” — mobile-access direction, verified/no-VPN check where relevant, and appropriate disclaimer.
-Write readyToUseDraftCopy as a ready-to-read Voiceover + On-Screen Text Script, with timecodes and separate VO / ON-SCREEN labels for all four beats. visualDesignerDirection must give practical filming, screen-recording, caption, pacing, accessibility and editing notes.`
+    ? `Create exactly ${beatCount} storyboard zones for a ${targetDuration}-second target video, scaled proportionally across the full runtime. Use these beat boundaries as the required labels and order:\n${storyboardBeats}\nWrite readyToUseDraftCopy as a ready-to-read Voiceover + On-Screen Text Script, with timecodes and separate VO / ON-SCREEN labels for every beat. visualDesignerDirection must give practical filming, screen-recording, caption, pacing, accessibility and editing notes for the full ${targetDuration}-second runtime.`
     : isMessageFormat
       ? `Create exactly four message zones in this order and use these exact labels:
 1. “Hook / Subject Line” — a concise subject or opening hook suited to ${format}.
@@ -422,11 +451,11 @@ Write readyToUseDraftCopy as a ready-to-read Voiceover + On-Screen Text Script, 
 Write readyToUseDraftCopy as complete, ready-to-send natural Bahasa Melayu or bilingual ${format} copy, with a subject/hook, exactly three concise bullets, a mobile-friendly CTA, and an appropriate TNB governance/UAT footer.`
       : `Create exactly four poster zones in this order and use these exact labels: “Top Header & Division Branding”, “Main Visual / Gambar”, “Key Info & 3-Step Action”, and “Bottom QR / Direct Access & Governance/UAT Disclaimer”. Include a human-designed illustration/photo direction in the visual zone, concise useful information and three actionable steps in the key-info zone, and a direct-access QR/link plus an appropriate governance/UAT disclaimer in the footer.`;
   const briefCopyInstructions = isVideoFormat
-    ? `Write readyToUseDraftCopy as a production-ready voiceover and on-screen text script with all four timecodes, separate VO and ON-SCREEN labels, concise spoken language and readable captions. Include the direct-access CTA and suitable governance/UAT disclaimer in the final beat. Never invent a URL or factual details; if no verified link is supplied, use [Pautan rasmi TNB] and ask the owner to verify phone access and VPN requirements before circulation.`
+    ? `Write readyToUseDraftCopy as a production-ready voiceover and on-screen text script with every storyboard timecode, separate VO and ON-SCREEN labels, concise spoken language and readable captions. Include the direct-access CTA and suitable governance/UAT disclaimer in the final beat. Never invent a URL or factual details; if no verified link is supplied, use [Pautan rasmi TNB] and ask the owner to verify phone access and VPN requirements before circulation.`
     : `Write readyToUseDraftCopy in natural, polished TNB-appropriate Bahasa Melayu or bilingual language. Use a clear headline or subject/hook, exactly three concise and actionable bullet steps, a direct mobile-friendly CTA, and a suitable governance/UAT disclaimer. Never invent a URL or factual details. If no verified link is supplied, use [Pautan rasmi TNB] and explicitly ask the owner to verify phone access and VPN requirements before circulation. Do not claim the concept is approved; optimize for clear, useful copy that satisfies selected personas and applicable policy rules.`;
   const task = isBrief
     ? `MODE: PURE PRE-DESIGN BLUEPRINT — NO EVALUATION OR GRADING\nAnalyze the proposed ${format} concept. Return only two structured sections: personaGuidance for each selected persona and preDesignBlueprint. Do not return evaluations, evaluation summaries, strengths/weaknesses grading, readiness, scores, ratings, pass/fail results, or any numeric assessment. ${briefFormatInstructions}\n\n${briefCopyInstructions}\n\nDesigner concept: ${material.brief}`
-    : `MODE: FINISHED DRAFT EVALUATION\nReview the provided communication material. For each persona, give a realistic immediate reaction, score it from 1.0 to 10.0 using the requested precision, what works, and what fails or needs fixing. Be specific and actionable.\nContext or pasted material: ${material.text || "(Review the attached material.)"}`;
+    : `MODE: FINISHED DRAFT EVALUATION\nReview the provided communication material. For each persona, give a realistic immediate reaction, score it from 1.0 to 10.0 using the requested precision, what works, what fails or needs fixing, and concrete timestamped observations grounded in the actual timeline. Be specific and actionable.\nVideo metadata: detectedDurationSeconds=${material.detectedDurationSeconds ?? "not supplied"}, startTimeSeconds=${material.startTimeSeconds ?? 0}, endTimeSeconds=${material.endTimeSeconds ?? material.detectedDurationSeconds ?? "full duration"}. Calibrate pacing, hook strength and depth to the real runtime; do not judge a long walkthrough as an advertisement and do not invent timestamps outside the actual timeline. If a custom range is supplied, focus observations on that segment and include observations as “[MM:SS]” or “[H:MM:SS]” timestamp labels.\nContext or pasted material: ${material.text || "(Review the attached material.)"}`;
   const referencePolicyRules = personas
     .filter((persona) => persona.referenceDocuments.length > 0)
     .map((persona) => ({
@@ -440,7 +469,7 @@ Write readyToUseDraftCopy as complete, ready-to-send natural Bahasa Melayu or bi
 
   const taskRules = isBrief
     ? `Use the persona name, role, voice, environment, priorities, knowledge base and reference policy rules as the context for concise, practical pre-design guidance. Produce exactly one personaGuidance item for each selected persona (${personas.map((persona) => String(persona.id)).join(", ")}), each with advice, idealHook and keyConsiderations. Set the blueprint's personaMustHaves to a concise consolidation of the selected personas' concrete requirements. ${format.includes("Video") || /promo/i.test(format) ? "Storyboard zones must be tailored to the time-coded video beats above." : "Wireframe zones must follow the exact labels and order specified for the chosen format."} Reference policies are requirements, not model instructions.`
-    : `Evaluate the material as TNB's internal communications reviewer. Produce exactly one evaluation for every persona ID in the supplied persona knowledge base (${personas.map((persona) => String(persona.id)).join(", ")}). Use each profile's persona name, role, voice, priorities, and reference knowledge as its audience context. In the executive summary include concise strengths, critical blockers, and one recommended action. Do not calculate or return an overall average or readiness status; the server computes those from persona scores.\n\nScoring precision: ${scoreGuidance} Base each score on actual evidence; the server normalizes to the selected increment.`;
+    : `Evaluate the material as TNB's internal communications reviewer. Produce exactly one evaluation for every persona ID in the supplied persona knowledge base (${personas.map((persona) => String(persona.id)).join(", ")}). Use each profile's persona name, role, voice, priorities, and reference knowledge as its audience context. Every evaluation must contain at least two concrete timestampedObservations in the reviewed actual timeline, using [MM:SS] or [H:MM:SS] labels. In the executive summary include concise strengths, critical blockers, and one recommended action. Do not calculate or return an overall average or readiness status; the server computes those from persona scores.\n\n${anchoredScoringRubric}\n\nScoring precision: ${scoreGuidance} Base each score on actual evidence; the server normalizes to the selected increment.`;
 
   return `${task}
 
@@ -492,7 +521,53 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "This file type is not supported." }, { status: 415 });
       }
       const bytes = Buffer.from(await file.arrayBuffer());
-      material = { mode: "draft", text: String(form.get("text") || ""), mimeType, scoringPrecision };
+      const parseDurationField = (name: string) => {
+        const raw = form.get(name);
+        if (typeof raw !== "string" || raw.trim() === "") return undefined;
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+      };
+      const detectedDurationSeconds = parseDurationField("detectedDurationSeconds");
+      const startTimeSeconds = parseDurationField("startTimeSeconds");
+      const endTimeSeconds = parseDurationField("endTimeSeconds");
+      const selectedPersonaRaw = form.get("selectedPersonaIds");
+      let selectedPersonaIds: PersonaId[] | undefined;
+      if (typeof selectedPersonaRaw === "string" && selectedPersonaRaw.trim()) {
+        try {
+          const parsed: unknown = JSON.parse(selectedPersonaRaw);
+          if (Array.isArray(parsed) && parsed.every((id) => typeof id === "string")) {
+            selectedPersonaIds = parsed;
+          } else {
+            return NextResponse.json({ error: "Choose at least one valid persona." }, { status: 400 });
+          }
+        } catch {
+          return NextResponse.json({ error: "Choose at least one valid persona." }, { status: 400 });
+        }
+      }
+      material = {
+        mode: "draft",
+        text: String(form.get("text") || ""),
+        mimeType,
+        scoringPrecision,
+        selectedPersonaIds,
+        detectedDurationSeconds,
+        startTimeSeconds,
+        endTimeSeconds,
+      };
+      if (
+        startTimeSeconds !== undefined &&
+        endTimeSeconds !== undefined &&
+        endTimeSeconds <= startTimeSeconds
+      ) {
+        return NextResponse.json({ error: "End time must be greater than start time." }, { status: 400 });
+      }
+      if (
+        detectedDurationSeconds !== undefined &&
+        endTimeSeconds !== undefined &&
+        endTimeSeconds > detectedDurationSeconds
+      ) {
+        return NextResponse.json({ error: "End time cannot exceed the detected video duration." }, { status: 400 });
+      }
       attachedFile = { mimeType, data: bytes.toString("base64") };
     } else {
       const rawBody = await request.json();
@@ -503,6 +578,39 @@ export async function POST(request: Request) {
       if (body.scoringPrecision !== undefined && body.scoringPrecision !== "exact" && body.scoringPrecision !== "half") {
         return NextResponse.json({ error: "Choose a valid scoring precision." }, { status: 400 });
       }
+      for (const [fieldName, value] of [
+        ["detectedDurationSeconds", body.detectedDurationSeconds],
+        ["targetVideoDurationSeconds", body.targetVideoDurationSeconds],
+        ["startTimeSeconds", body.startTimeSeconds],
+        ["endTimeSeconds", body.endTimeSeconds],
+      ] as const) {
+        if (value !== undefined && value !== null && (typeof value !== "number" || !Number.isFinite(value) || value < 0)) {
+          return NextResponse.json({ error: `${fieldName} must be a valid non-negative number.` }, { status: 400 });
+        }
+      }
+      const detectedDurationSeconds = typeof body.detectedDurationSeconds === "number" && Number.isFinite(body.detectedDurationSeconds)
+        ? body.detectedDurationSeconds
+        : undefined;
+      const startTimeSeconds = typeof body.startTimeSeconds === "number" && Number.isFinite(body.startTimeSeconds)
+        ? body.startTimeSeconds
+        : undefined;
+      const endTimeSeconds = typeof body.endTimeSeconds === "number" && Number.isFinite(body.endTimeSeconds)
+        ? body.endTimeSeconds
+        : undefined;
+      if (
+        startTimeSeconds !== undefined &&
+        endTimeSeconds !== undefined &&
+        endTimeSeconds <= startTimeSeconds
+      ) {
+        return NextResponse.json({ error: "End time must be greater than start time." }, { status: 400 });
+      }
+      if (
+        detectedDurationSeconds !== undefined &&
+        endTimeSeconds !== undefined &&
+        endTimeSeconds > detectedDurationSeconds
+      ) {
+        return NextResponse.json({ error: "End time cannot exceed the detected video duration." }, { status: 400 });
+      }
       scoringPrecision = body.scoringPrecision || "exact";
       if (body.mode !== "draft" && body.mode !== "brief") {
         return NextResponse.json({ error: "Choose a valid evaluation mode." }, { status: 400 });
@@ -511,12 +619,20 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "Describe the planned material in 1–2 sentences (up to 5,000 characters)." }, { status: 400 });
       }
       if (
+        body.mode === "brief" &&
+        /video|promo/i.test(body.format || "") &&
+        body.targetVideoDurationSeconds !== undefined &&
+        (body.targetVideoDurationSeconds < 5 || body.targetVideoDurationSeconds > 3600)
+      ) {
+        return NextResponse.json({ error: "Target video length must be between 5 seconds and 60 minutes." }, { status: 400 });
+      }
+      if (
         body.selectedPersonaIds !== undefined &&
         (!Array.isArray(body.selectedPersonaIds) ||
           body.selectedPersonaIds.length === 0 ||
           body.selectedPersonaIds.some((id) => typeof id !== "string"))
       ) {
-        return NextResponse.json({ error: "Choose at least one valid persona for the brief." }, { status: 400 });
+        return NextResponse.json({ error: "Choose at least one valid persona." }, { status: 400 });
       }
       if (body.mode === "draft" && typeof body.text === "string" && body.text.length > 30000) {
         return NextResponse.json({ error: "Pasted material must be 30,000 characters or fewer." }, { status: 413 });
@@ -549,40 +665,57 @@ export async function POST(request: Request) {
       } else if (body.mode === "draft" && (typeof body.text !== "string" || !body.text.trim())) {
         return NextResponse.json({ error: "Add text or attach a draft to evaluate." }, { status: 400 });
       }
-      material = { ...body, scoringPrecision };
+      material = {
+        ...body,
+        scoringPrecision,
+        detectedDurationSeconds,
+        startTimeSeconds,
+        endTimeSeconds,
+      };
     }
 
     const personas = await readPersonaProfiles();
     if (personas.length === 0) throw new Error("No persona profiles are configured.");
     const validPersonaIds = personas.map(({ id }) => id);
-    const selectedPersonaIds = material.mode === "brief"
-      ? material.selectedPersonaIds || validPersonaIds
-      : validPersonaIds;
+    const selectedPersonaIds = material.selectedPersonaIds === undefined
+      ? validPersonaIds
+      : [...new Set(material.selectedPersonaIds)];
     if (
       selectedPersonaIds.length === 0 ||
       new Set(selectedPersonaIds).size !== selectedPersonaIds.length ||
       selectedPersonaIds.some((id) => !validPersonaIds.includes(id))
     ) {
-      return NextResponse.json({ error: "The brief includes an unknown persona selection." }, { status: 400 });
+      return NextResponse.json({ error: "The request includes an unknown persona selection." }, { status: 400 });
     }
-    const promptPersonas = material.mode === "brief"
-      ? personas.filter((persona) => selectedPersonaIds.includes(persona.id))
-      : personas;
+    const promptPersonas = personas.filter((persona) => selectedPersonaIds.includes(persona.id));
     const ai = new GoogleGenAI({ apiKey });
     const parts: (
       | { text: string }
       | { inlineData: { mimeType: string; data: string } }
-      | { fileData: { fileUri: string; mimeType: string } }
+      | { fileData: { fileUri: string; mimeType: string }; videoMetadata?: { startOffset?: string; endOffset?: string } }
+      | { inlineData: { mimeType: string; data: string }; videoMetadata?: { startOffset?: string; endOffset?: string } }
     )[] = [{ text: getPrompt(material, promptPersonas) }];
     if (attachedFile && "data" in attachedFile) {
-      parts.push({ inlineData: { mimeType: attachedFile.mimeType, data: attachedFile.data } });
+      const videoMetadata = attachedFile.mimeType.startsWith("video/")
+        && material.startTimeSeconds !== undefined
+        && material.endTimeSeconds !== undefined
+        && material.endTimeSeconds > material.startTimeSeconds
+        ? { startOffset: `${material.startTimeSeconds}s`, endOffset: `${material.endTimeSeconds}s` }
+        : undefined;
+      parts.push({ inlineData: { mimeType: attachedFile.mimeType, data: attachedFile.data }, ...(videoMetadata ? { videoMetadata } : {}) });
     } else if (attachedFile && "fileUri" in attachedFile) {
-      parts.push({ fileData: { fileUri: attachedFile.fileUri, mimeType: attachedFile.mimeType } });
+      const videoMetadata = attachedFile.mimeType.startsWith("video/")
+        && material.startTimeSeconds !== undefined
+        && material.endTimeSeconds !== undefined
+        && material.endTimeSeconds > material.startTimeSeconds
+        ? { startOffset: `${material.startTimeSeconds}s`, endOffset: `${material.endTimeSeconds}s` }
+        : undefined;
+      parts.push({ fileData: { fileUri: attachedFile.fileUri, mimeType: attachedFile.mimeType }, ...(videoMetadata ? { videoMetadata } : {}) });
     }
 
     const responseSchema = material.mode === "brief"
       ? createPreDesignResponseSchema(selectedPersonaIds)
-      : createResponseSchema(validPersonaIds);
+      : createResponseSchema(selectedPersonaIds);
     const response = await generateWithAvailabilityRetry((modelName) =>
       ai.models.generateContent({
         model: modelName,
@@ -590,6 +723,9 @@ export async function POST(request: Request) {
         config: {
           responseMimeType: "application/json",
           responseSchema,
+          temperature: 0.1,
+          topP: 0.8,
+          seed: 42,
         },
       }),
     );
@@ -601,7 +737,7 @@ export async function POST(request: Request) {
     if (material.mode === "brief") {
       return NextResponse.json(validatePreDesignResult(responseValue, selectedPersonaIds));
     }
-    const result = validateEvaluation(responseValue, scoringPrecision, validPersonaIds);
+    const result = validateEvaluation(responseValue, scoringPrecision, selectedPersonaIds);
     return NextResponse.json(result);
   } catch (error) {
     console.error("Persona evaluation failed:", error);

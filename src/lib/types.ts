@@ -12,6 +12,7 @@ export interface PersonaEvaluation {
   immediateReaction: string;
   whatWorks: string[];
   whatFails: string[];
+  timestampedObservations: string[];
   idealHook: string;
   mustHaves: string[];
   avoid: string[];

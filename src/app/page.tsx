@@ -38,6 +38,7 @@ import {
   KeyboardEvent as ReactKeyboardEvent,
   useEffect,
   useCallback,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -90,7 +91,8 @@ function isPreDesignResult(value: unknown): value is PreDesignResult {
   return (
     isStringArray(blueprint.personaMustHaves) &&
     Array.isArray(blueprint.visualWireframeZones) &&
-    blueprint.visualWireframeZones.length === 4 &&
+    blueprint.visualWireframeZones.length >= 3 &&
+    blueprint.visualWireframeZones.length <= 8 &&
     blueprint.visualWireframeZones.every((zone) =>
       isRecord(zone) && typeof zone.label === "string" && typeof zone.content === "string",
     ) &&
@@ -116,6 +118,7 @@ function isEvaluationResult(value: unknown): value is EvaluationResult {
       typeof evaluation.immediateReaction === "string" &&
       isStringArray(evaluation.whatWorks) &&
       isStringArray(evaluation.whatFails) &&
+      isStringArray(evaluation.timestampedObservations) &&
       typeof evaluation.idealHook === "string" &&
       isStringArray(evaluation.mustHaves) &&
       isStringArray(evaluation.avoid),
@@ -199,6 +202,10 @@ type Material = {
   text?: string;
   brief?: string;
   format?: string;
+  targetVideoDurationSeconds?: number;
+  detectedDurationSeconds?: number;
+  startTimeSeconds?: number;
+  endTimeSeconds?: number;
   file?: File;
   fileBlob?: Blob;
 };
@@ -246,8 +253,17 @@ function scoreForPrecision(score: number, precision: ScoringPrecision) {
 }
 
 function averageForPrecision(evaluations: PersonaEvaluation[], precision: ScoringPrecision) {
+  if (evaluations.length === 0) return 0;
   const total = evaluations.reduce((sum, evaluation) => sum + scoreForPrecision(evaluation.hitScore, precision), 0);
   return Number((total / evaluations.length).toFixed(1));
+}
+
+function deterministicRoundOverallScore(version: EvaluationVersion): number | undefined {
+  if (version.mode !== "evaluate") return undefined;
+  const selectedResults = version.fullResults.evaluations.filter((evaluation) =>
+    version.selectedPersonas.includes(evaluation.personaId),
+  );
+  return averageForPrecision(selectedResults, "exact");
 }
 
 function personaScoreForRound(version: EvaluationVersion, personaId: PersonaId) {
@@ -263,6 +279,44 @@ function readinessForScore(score: number): ReadinessStatus {
 function formatBytes(bytes: number) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDuration(seconds: number) {
+  const safeSeconds = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor(safeSeconds / 60);
+  const remainingSeconds = safeSeconds % 60;
+  return `${minutes}:${remainingSeconds.toString().padStart(2, "0")}`;
+}
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  timeoutMs: number,
+  timeoutMessage: string,
+) {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (reason) {
+    if (reason instanceof DOMException && reason.name === "AbortError") {
+      throw new Error(timeoutMessage);
+    }
+    throw reason;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+function parseTimestamp(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) return 0;
+  const parts = trimmed.split(":").map((part) => Number(part));
+  if (parts.some((part) => !Number.isFinite(part) || part < 0)) return undefined;
+  if (parts.length === 1) return parts[0];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return undefined;
 }
 
 function formatHistoryTimestamp(timestamp: string) {
@@ -351,6 +405,9 @@ function PersonaCard({
           </section>
           <BulletGroup title="What Works" items={evaluation.whatWorks} tone="green" />
           <BulletGroup title="What Fails / Needs Fixing" items={evaluation.whatFails} tone="red" />
+          {evaluation.timestampedObservations.length > 0 && (
+            <BulletGroup title="Timestamped Observations" items={evaluation.timestampedObservations} tone="blue" />
+          )}
         </>
       ) : (
         <>
@@ -409,7 +466,7 @@ function BulletGroup({
 }: {
   title: string;
   items: string[];
-  tone: "green" | "red";
+  tone: "green" | "red" | "blue";
 }) {
   return (
     <section className="mb-4 last:mb-0">
@@ -418,7 +475,7 @@ function BulletGroup({
         <ul className="space-y-2">
           {items.map((item, index) => (
             <li className="flex gap-2 text-sm leading-5 text-slate-600" key={`${item}-${index}`}>
-              <span className={`mt-0.5 shrink-0 ${tone === "green" ? "text-emerald-600" : "text-rose-600"}`}>
+              <span className={`mt-0.5 shrink-0 ${tone === "green" ? "text-emerald-600" : tone === "red" ? "text-rose-600" : "text-blue-600"}`}>
                 {tone === "green" ? <Check size={15} /> : <X size={15} />}
               </span>
               <span>{item}</span>
@@ -481,7 +538,7 @@ function downloadMaterial(material: Material) {
   anchor.href = url;
   anchor.download = fileName;
   anchor.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
 function EvaluationRound({
@@ -504,12 +561,16 @@ function EvaluationRound({
   const mode: Mode = version.mode === "brief" ? "brief" : "draft";
   const evaluationResult = version.mode === "evaluate" ? version.fullResults : undefined;
   const briefResult = version.mode === "brief" ? version.fullResults : undefined;
-  const exactAverage = evaluationResult ? averageForPrecision(evaluationResult.evaluations, "exact") : 0;
-  const halfStepAverage = evaluationResult ? averageForPrecision(evaluationResult.evaluations, "half") : 0;
+  const selectedEvaluationResults = evaluationResult?.evaluations.filter((evaluation) =>
+    version.selectedPersonas.includes(evaluation.personaId),
+  ) || [];
+  const exactAverage = averageForPrecision(selectedEvaluationResults, "exact");
+  const halfStepAverage = averageForPrecision(selectedEvaluationResults, "half");
   const displayedAverage = version.scoreDisplayMode === "exact" ? exactAverage : halfStepAverage;
   const readiness = readinessForScore(displayedAverage);
   const averageDelta = Number((halfStepAverage - exactAverage).toFixed(1));
   const filteredEvaluations = evaluationResult?.evaluations
+    .slice()
     .filter((evaluation) => version.selectedPersonas.includes(evaluation.personaId))
     .map((evaluation) => ({ ...evaluation, hitScore: scoreForPrecision(evaluation.hitScore, version.scoreDisplayMode) }))
     .sort((left, right) => personas.findIndex((persona) => persona.id === left.personaId) - personas.findIndex((persona) => persona.id === right.personaId));
@@ -546,7 +607,7 @@ function EvaluationRound({
     format: version.format,
   };
   const scoreChange = version.mode === "evaluate" && previousScore !== undefined
-    ? Number((version.overallScore - previousScore).toFixed(1))
+    ? Number(((deterministicRoundOverallScore(version) ?? 0) - previousScore).toFixed(1))
     : undefined;
 
   async function copyRoundSummary() {
@@ -627,6 +688,7 @@ function EvaluationRound({
         <PreDesignBlueprintCard
           blueprint={briefResult.preDesignBlueprint}
           format={version.format || "Poster / Banner"}
+          targetVideoDurationSeconds={version.targetVideoDurationSeconds}
           onTestDraft={(copy) => onTestDraft(
             copy,
             version.selectedPersonas,
@@ -641,7 +703,7 @@ function EvaluationRound({
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h3 className="text-lg font-bold text-navy">Audience perspectives</h3>
-          <p className="mt-1 text-sm text-slate-500">{version.selectedPersonas.length} of {personas.length} persona cards</p>
+          <p className="mt-1 text-sm text-slate-500">{filteredEvaluations?.length || 0} selected persona cards</p>
         </div>
       </div>
       <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 xl:grid-cols-4">
@@ -661,12 +723,14 @@ function EvaluationRound({
 function PreDesignBlueprintCard({
   blueprint,
   format,
+  targetVideoDurationSeconds,
   onTestDraft,
   onCopy,
   copied,
 }: {
   blueprint: PreDesignBlueprint;
   format: string;
+  targetVideoDurationSeconds?: number;
   onTestDraft: (copy: string) => void;
   onCopy: () => void;
   copied: boolean;
@@ -709,8 +773,10 @@ function PreDesignBlueprintCard({
           {isVideo && (
             <div className="rounded-lg border border-slate-200 bg-white p-4">
               <div className="mb-4 flex items-center justify-between">
-                <h4 className="text-xs font-bold uppercase tracking-wide text-blue-900">30-second storyboard</h4>
-                <span className="rounded-full bg-blue-50 px-2 py-1 text-[10px] font-bold text-blue-800">4 beats</span>
+                <h4 className="text-xs font-bold uppercase tracking-wide text-blue-900">Target-length storyboard</h4>
+                <span className="rounded-full bg-blue-50 px-2 py-1 text-[10px] font-bold text-blue-800">
+                  {blueprint.visualWireframeZones.length} beats{targetVideoDurationSeconds ? ` · ${formatDuration(targetVideoDurationSeconds)}` : ""}
+                </span>
               </div>
               <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                 {blueprint.visualWireframeZones.map((zone, index) => (
@@ -820,7 +886,7 @@ function PreDesignBlueprintCard({
           )}
           <div className="mt-3 grid gap-2 sm:grid-cols-2">
             {(isVideo
-              ? [["0–3s", "Attention hook"], ["3–10s", "Workplace context"], ["10–25s", "Solution & 3-step demo"], ["25–30s", "CTA & governance"]]
+              ? blueprint.visualWireframeZones.map((zone) => [zone.label, zone.content])
               : isMessage
                 ? [["Part 1", "Hook / Subject Line"], ["Part 2", "3-Bullet Key Info"], ["Part 3", "Mobile-Friendly CTA Link"], ["Part 4", "Governance/UAT Footer"]]
                 : [
@@ -933,7 +999,7 @@ function ComparisonRoundPanel({
           <h3 className="font-bold text-slate-900">v{version.versionNumber}</h3>
           <p className="text-xs text-slate-500">{formatHistoryTimestamp(version.timestamp)}</p>
         </div>
-        {version.mode === "evaluate" && <span className="text-xl font-extrabold text-navy">{version.overallScore.toFixed(1)}<span className="ml-1 text-xs font-semibold text-slate-500">/ 10</span></span>}
+        {version.mode === "evaluate" && <span className="text-xl font-extrabold text-navy">{(deterministicRoundOverallScore(version) ?? 0).toFixed(1)}<span className="ml-1 text-xs font-semibold text-slate-500">/ 10</span></span>}
       </header>
       <MaterialPreview material={material} previewUrl={previewUrl} />
       {version.mode === "brief" ? (
@@ -941,6 +1007,7 @@ function ComparisonRoundPanel({
           <PreDesignBlueprintCard
             blueprint={version.fullResults.preDesignBlueprint}
               format={version.format || "Poster / Banner"}
+              targetVideoDurationSeconds={version.targetVideoDurationSeconds}
             onTestDraft={(copy) => onTestDraft(copy, version.selectedPersonas, version.scoreDisplayMode)}
             onCopy={() => {
               void navigator.clipboard.writeText(makePreDesignText(version.fullResults)).then(() => setCopied(true));
@@ -980,6 +1047,12 @@ export default function Home() {
   const [draftText, setDraftText] = useState("");
   const [brief, setBrief] = useState("");
   const [format, setFormat] = useState("Poster / Banner");
+  const [targetVideoPreset, setTargetVideoPreset] = useState("30");
+  const [customTargetSeconds, setCustomTargetSeconds] = useState("45");
+  const [detectedDurationSeconds, setDetectedDurationSeconds] = useState<number | null>(null);
+  const [focusTimeRange, setFocusTimeRange] = useState(false);
+  const [rangeStart, setRangeStart] = useState("0:00");
+  const [rangeEnd, setRangeEnd] = useState("0:00");
   const [scoringPrecision, setScoringPrecision] = useState<ScoringPrecision>("exact");
   const [selectedPersonas, setSelectedPersonas] = useState<PersonaId[]>([]);
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -1161,6 +1234,12 @@ export default function Home() {
       materialType,
       materialTitle: materialType === "text" ? title : undefined,
       format: mode === "brief" ? format : undefined,
+      targetVideoDurationSeconds: mode === "brief" && /video|promo/i.test(format)
+        ? getTargetVideoDurationSeconds()
+        : undefined,
+      detectedDurationSeconds: selectedFileKind === "video" ? detectedDurationSeconds ?? undefined : undefined,
+      startTimeSeconds: selectedFileKind === "video" && focusTimeRange ? parseTimestamp(rangeStart) ?? undefined : undefined,
+      endTimeSeconds: selectedFileKind === "video" && focusTimeRange ? parseTimestamp(rangeEnd) ?? undefined : undefined,
       fileName: file?.name,
       fileMimeType: file ? getFileMimeType(file) : undefined,
       fileBlob: file ? file.slice(0, file.size, file.type) : undefined,
@@ -1177,7 +1256,10 @@ export default function Home() {
       version = {
         ...versionBase,
         mode: "evaluate",
-        overallScore: averageForPrecision(fullResults.evaluations, "exact"),
+        overallScore: averageForPrecision(
+          fullResults.evaluations.filter((evaluation) => selectedPersonas.includes(evaluation.personaId)),
+          "exact",
+        ),
         fullResults,
       };
     }
@@ -1212,7 +1294,12 @@ export default function Home() {
   }
 
   function restoreSession(session: EvaluationSession) {
-    const version = session.versions[session.versions.length - 1];
+    const matchingVersions = historyFilter === "briefs"
+      ? session.versions.filter((item) => item.mode === "brief")
+      : historyFilter === "evaluations"
+        ? session.versions.filter((item) => item.mode === "evaluate")
+        : session.versions;
+    const version = matchingVersions[matchingVersions.length - 1];
     if (!version) return;
     const validIds = new Set(personas.map((persona) => persona.id));
     const restoredFile = version.fileBlob && version.fileName
@@ -1221,7 +1308,7 @@ export default function Home() {
     setActiveSession(session);
     setActiveRoundNumber(version.versionNumber);
     setCompareRoundNumbers({
-      left: session.versions[0].versionNumber,
+      left: matchingVersions[0].versionNumber,
       right: version.versionNumber,
     });
     setCompareMode(false);
@@ -1231,6 +1318,24 @@ export default function Home() {
     setDraftText(version.mode === "evaluate" && version.materialType === "text" ? version.textContent : "");
     setBrief(version.mode === "brief" ? version.textContent : "");
     setFormat(version.format || "Poster / Banner");
+    setDetectedDurationSeconds(version.detectedDurationSeconds ?? null);
+    setRangeStart(version.startTimeSeconds !== undefined ? formatDuration(version.startTimeSeconds) : "0:00");
+    setRangeEnd(
+      version.endTimeSeconds !== undefined
+        ? formatDuration(version.endTimeSeconds)
+        : version.detectedDurationSeconds !== undefined
+          ? formatDuration(version.detectedDurationSeconds)
+          : "0:00",
+    );
+    setFocusTimeRange(version.startTimeSeconds !== undefined || version.endTimeSeconds !== undefined);
+    setTargetVideoPreset(
+      version.targetVideoDurationSeconds === 15 || version.targetVideoDurationSeconds === 30 ||
+      version.targetVideoDurationSeconds === 60 || version.targetVideoDurationSeconds === 120 ||
+      version.targetVideoDurationSeconds === 150
+        ? String(version.targetVideoDurationSeconds)
+        : "custom",
+    );
+    setCustomTargetSeconds(String(version.targetVideoDurationSeconds || 45));
     setSelectedPersonas(version.selectedPersonas.filter((id) => validIds.has(id)));
     setScoringPrecision(version.scoreDisplayMode);
     setMaterial({
@@ -1312,6 +1417,20 @@ export default function Home() {
     }
   }
 
+  function resetMediaAndWorkspaceState() {
+    setFile(null);
+    setDraftText("");
+    setBrief("");
+    setFormat("Poster / Banner");
+    setTargetVideoPreset("30");
+    setCustomTargetSeconds("45");
+    setDetectedDurationSeconds(null);
+    setFocusTimeRange(false);
+    setRangeStart("0:00");
+    setRangeEnd("0:00");
+    setDraftInput("file");
+  }
+
   function acceptFile(candidate: File) {
     const extension = candidate.name.split(".").pop()?.toLowerCase() || "";
     if (!acceptedExtensions.has(extension)) {
@@ -1323,7 +1442,40 @@ export default function Home() {
       return;
     }
     setError("");
+    resetMediaAndWorkspaceState();
     setFile(candidate);
+    if (candidate.type.startsWith("video/") || /\.(mp4|mov|webm)$/i.test(candidate.name)) {
+      const objectUrl = URL.createObjectURL(candidate);
+      const video = document.createElement("video");
+      video.preload = "metadata";
+      let detected = false;
+      const detectionTimeout = window.setTimeout(() => {
+        if (detected) return;
+        detected = true;
+        setDetectedDurationSeconds(null);
+        setError("Could not detect this video's runtime within 12 seconds. Try a supported MP4, MOV or WEBM file.");
+        URL.revokeObjectURL(objectUrl);
+        video.removeAttribute("src");
+      }, 12_000);
+      video.onloadedmetadata = () => {
+        if (detected) return;
+        detected = true;
+        window.clearTimeout(detectionTimeout);
+        const duration = Number.isFinite(video.duration) ? Math.max(0, video.duration) : null;
+        setDetectedDurationSeconds(duration);
+        if (duration !== null) setRangeEnd(formatDuration(duration));
+        URL.revokeObjectURL(objectUrl);
+      };
+      video.onerror = () => {
+        if (detected) return;
+        detected = true;
+        window.clearTimeout(detectionTimeout);
+        setDetectedDurationSeconds(null);
+        setError("Could not read this video's metadata. Check the codec or try an MP4, MOV or WEBM file.");
+        URL.revokeObjectURL(objectUrl);
+      };
+      video.src = objectUrl;
+    }
   }
 
   function onFileChange(event: ChangeEvent<HTMLInputElement>) {
@@ -1351,7 +1503,7 @@ export default function Home() {
         if (event.lengthComputable) setUploadProgress(Math.round((event.loaded / event.total) * 70));
       };
       xhr.onerror = () => reject(new Error("Browser upload fallback failed: network or CORS error while reaching the AI service."));
-      xhr.ontimeout = () => reject(new Error("Browser upload fallback timed out after 120 seconds."));
+      xhr.ontimeout = () => reject(new Error("Browser upload fallback timed out after 30 minutes."));
       xhr.onabort = () => reject(new Error("Browser upload fallback was interrupted."));
       xhr.onload = () => {
         if (xhr.status < 200 || xhr.status >= 300) {
@@ -1384,15 +1536,20 @@ export default function Home() {
 
   async function uploadViaResumable(selectedFile: File) {
     setStatusText("Starting resumable AI service upload fallback");
-    const sessionResponse = await fetch("/api/upload-session", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify({
-        fileName: selectedFile.name,
-        mimeType: getFileMimeType(selectedFile),
-        fileSize: selectedFile.size,
-      }),
-    });
+    const sessionResponse = await fetchWithTimeout(
+      "/api/upload-session",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          fileName: selectedFile.name,
+          mimeType: getFileMimeType(selectedFile),
+          fileSize: selectedFile.size,
+        }),
+      },
+      30_000,
+      "The Gemini upload-session request timed out. Please try again.",
+    );
     if (!sessionResponse.ok) {
       throw new Error(await responseErrorMessage(sessionResponse, "Could not initialize the AI service upload session"));
     }
@@ -1406,11 +1563,16 @@ export default function Home() {
     setStatusText("Waiting for the AI service to process the file");
 
     for (let attempt = 0; attempt < 600; attempt += 1) {
-      const statusResponse = await fetch("/api/file-status", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
-        body: JSON.stringify({ fileName }),
-      });
+      const statusResponse = await fetchWithTimeout(
+        "/api/file-status",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify({ fileName }),
+        },
+        20_000,
+        "The uploaded-file status check timed out. Please retry with a smaller file.",
+      );
       if (!statusResponse.ok) {
         throw new Error(await responseErrorMessage(statusResponse, "Could not check the uploaded file"));
       }
@@ -1437,11 +1599,16 @@ export default function Home() {
     setUploadProgress(20);
     const formData = new FormData();
     formData.set("file", selectedFile);
-    const response = await fetch("/api/upload", {
-      method: "POST",
-      headers: authHeaders(),
-      body: formData,
-    });
+    const response = await fetchWithTimeout(
+      "/api/upload",
+      {
+        method: "POST",
+        headers: authHeaders(),
+        body: formData,
+      },
+      60_000,
+      "The server upload timed out. Try a smaller or compressed file.",
+    );
     if (!response.ok) {
       throw new Error(await responseErrorMessage(response, "Server-side AI service upload failed"));
     }
@@ -1520,7 +1687,8 @@ export default function Home() {
       let currentMaterial: Material;
 
       if (mode === "brief") {
-        currentMaterial = { brief: brief.trim(), format };
+        const targetVideoDurationSeconds = /video|promo/i.test(format) ? getTargetVideoDurationSeconds() : undefined;
+        currentMaterial = { brief: brief.trim(), format, targetVideoDurationSeconds };
         payload = {
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
@@ -1528,6 +1696,7 @@ export default function Home() {
             mode,
             brief: brief.trim(),
             format,
+            targetVideoDurationSeconds,
             selectedPersonaIds: selectedPersonas,
             scoringPrecision: "exact",
           }),
@@ -1535,10 +1704,20 @@ export default function Home() {
         setUploadProgress(16);
       } else if (draftInput === "text") {
         currentMaterial = { text: draftText.trim() };
+        const startTimeSeconds = focusTimeRange && detectedDurationSeconds !== null ? parseTimestamp(rangeStart) : undefined;
+        const endTimeSeconds = focusTimeRange && detectedDurationSeconds !== null ? parseTimestamp(rangeEnd) : undefined;
         payload = {
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
-          body: JSON.stringify({ mode, text: draftText.trim(), scoringPrecision: "exact" }),
+          body: JSON.stringify({
+            mode,
+            text: draftText.trim(),
+            scoringPrecision: "exact",
+            selectedPersonaIds: selectedPersonas,
+            ...(detectedDurationSeconds !== null ? { detectedDurationSeconds } : {}),
+            ...(startTimeSeconds !== undefined ? { startTimeSeconds } : {}),
+            ...(endTimeSeconds !== undefined ? { endTimeSeconds } : {}),
+          }),
         };
         setUploadProgress(16);
       } else if (file && file.size < directUploadLimit) {
@@ -1548,6 +1727,16 @@ export default function Home() {
         formData.set("file", file);
         formData.set("text", "");
         formData.set("scoringPrecision", "exact");
+        formData.set("selectedPersonaIds", JSON.stringify(selectedPersonas));
+        if (selectedFileKind === "video" && detectedDurationSeconds !== null) {
+          formData.set("detectedDurationSeconds", String(detectedDurationSeconds));
+          if (focusTimeRange) {
+            const startTimeSeconds = parseTimestamp(rangeStart);
+            const endTimeSeconds = parseTimestamp(rangeEnd);
+            if (startTimeSeconds !== undefined) formData.set("startTimeSeconds", String(startTimeSeconds));
+            if (endTimeSeconds !== undefined) formData.set("endTimeSeconds", String(endTimeSeconds));
+          }
+        }
         payload = { method: "POST", headers: authHeaders(), body: formData };
         setUploadProgress(16);
       } else if (file) {
@@ -1562,6 +1751,10 @@ export default function Home() {
             fileUri: uploaded.fileUri,
             mimeType: uploaded.mimeType,
             scoringPrecision: "exact",
+            selectedPersonaIds: selectedPersonas,
+            detectedDurationSeconds: selectedFileKind === "video" ? detectedDurationSeconds : undefined,
+            startTimeSeconds: selectedFileKind === "video" && focusTimeRange ? parseTimestamp(rangeStart) : undefined,
+            endTimeSeconds: selectedFileKind === "video" && focusTimeRange ? parseTimestamp(rangeEnd) : undefined,
           }),
         };
       } else {
@@ -1571,7 +1764,12 @@ export default function Home() {
       setMaterial(currentMaterial);
       setStatusText("Running one combined persona evaluation");
       setUploadProgress((current) => Math.max(current, 84));
-      const response = await fetch("/api/evaluate", payload);
+      const response = await fetchWithTimeout(
+        "/api/evaluate",
+        payload,
+        60_000,
+        "The AI evaluation request timed out. Try again or use a smaller file.",
+      );
       const data: unknown = await response.json();
       if (!response.ok) {
         const detail = isRecord(data) && typeof data.error === "string" ? data.error : "Evaluation failed. Please try again.";
@@ -1607,15 +1805,13 @@ export default function Home() {
     setMaterial({});
     setError("");
     setUploadProgress(0);
-    setFile(null);
-    setDraftText("");
-    setBrief("");
+    resetMediaAndWorkspaceState();
     setMode("draft");
-    setDraftInput("file");
     setHistoryStorageWarning("");
   }
 
   function testBlueprintDraft(copy: string, personaIds: PersonaId[], precision: ScoringPrecision) {
+    resetMediaAndWorkspaceState();
     setMode("draft");
     setDraftInput("text");
     setFile(null);
@@ -1684,26 +1880,64 @@ export default function Home() {
     setSelectedPersonas(personas.filter((persona) => persona.category === preset).map((persona) => persona.id));
   }
 
+  function getTargetVideoDurationSeconds() {
+    if (targetVideoPreset === "custom") {
+      const parsed = Number(customTargetSeconds);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 30;
+    }
+    const presetDuration = Number(targetVideoPreset);
+    return Number.isFinite(presetDuration) ? presetDuration : 30;
+  }
+
   const activePersonaCategories = sortPersonaCategories(personas.flatMap((persona) => persona.category ? [persona.category] : []));
   const selectedFileKind = getFileKind(file || undefined);
-  const latestRound = activeSession?.versions[activeSession.versions.length - 1];
   const filteredSessions = sessions.filter((session) => {
     if (historyFilter === "all") return true;
     return session.versions.some((version) =>
       historyFilter === "briefs" ? version.mode === "brief" : version.mode === "evaluate",
     );
   });
-  const currentRound = activeSession?.versions.find((version) => version.versionNumber === activeRoundNumber) || latestRound;
-  const currentRoundIndex = activeSession && currentRound ? activeSession.versions.indexOf(currentRound) : -1;
-  const previousRound = currentRoundIndex > 0 && activeSession ? activeSession.versions[currentRoundIndex - 1] : undefined;
-  const compareLeftRound = activeSession?.versions.find((version) => version.versionNumber === compareRoundNumbers.left) || activeSession?.versions[0];
-  const compareRightRound = activeSession?.versions.find((version) => version.versionNumber === compareRoundNumbers.right) || latestRound;
+  const visibleRounds = useMemo(
+    () => activeSession
+      ? activeSession.versions.filter((version) =>
+          historyFilter === "all"
+            ? true
+            : historyFilter === "briefs"
+              ? version.mode === "brief"
+              : version.mode === "evaluate",
+        )
+      : [],
+    [activeSession, historyFilter],
+  );
+  const currentRound = visibleRounds.find((version) => version.versionNumber === activeRoundNumber) || visibleRounds[visibleRounds.length - 1];
+  const currentRoundIndex = currentRound ? visibleRounds.indexOf(currentRound) : -1;
+  const previousRound = currentRoundIndex > 0 ? visibleRounds[currentRoundIndex - 1] : undefined;
+  const compareLeftRound = visibleRounds.find((version) => version.versionNumber === compareRoundNumbers.left) || visibleRounds[0];
+  const compareRightRound = visibleRounds.find((version) => version.versionNumber === compareRoundNumbers.right) || visibleRounds[visibleRounds.length - 1];
   const canCompareScores = compareLeftRound?.mode === "evaluate" && compareRightRound?.mode === "evaluate";
   const comparedPersonas = compareLeftRound && compareRightRound
     ? personas.filter((persona) =>
         compareLeftRound.selectedPersonas.includes(persona.id) || compareRightRound.selectedPersonas.includes(persona.id),
       )
     : [];
+
+  useEffect(() => {
+    if (!activeSession || visibleRounds.length === 0) return;
+    const newestVisible = visibleRounds[visibleRounds.length - 1];
+    if (!visibleRounds.some((version) => version.versionNumber === activeRoundNumber)) {
+      setActiveRoundNumber(newestVisible.versionNumber);
+    }
+    setCompareRoundNumbers((current) => {
+      const left = visibleRounds.some((version) => version.versionNumber === current.left)
+        ? current.left
+        : visibleRounds[0].versionNumber;
+      const right = visibleRounds.some((version) => version.versionNumber === current.right)
+        ? current.right
+        : newestVisible.versionNumber;
+      if (current.left === left && current.right === right) return current;
+      return { left, right };
+    });
+  }, [historyFilter, activeSession, activeRoundNumber, visibleRounds]);
 
   return (
     <main className="min-h-screen">
@@ -1798,11 +2032,18 @@ export default function Home() {
             </div>
             <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
               {filteredSessions.length ? filteredSessions.map((session) => {
-                const scoredVersions = session.versions.filter((version) => version.mode === "evaluate");
-                const firstScore = scoredVersions[0]?.overallScore;
-                const latestScore = scoredVersions[scoredVersions.length - 1]?.overallScore;
-                const latestMode = session.versions[session.versions.length - 1]?.mode;
-                const briefOnly = session.versions.length > 0 && session.versions.every((version) => version.mode === "brief");
+                const matchingVersions = historyFilter === "briefs"
+                  ? session.versions.filter((version) => version.mode === "brief")
+                  : historyFilter === "evaluations"
+                    ? session.versions.filter((version) => version.mode === "evaluate")
+                    : session.versions;
+                const scoredVersions = matchingVersions.filter((version) => version.mode === "evaluate");
+                const latestMode = historyFilter === "briefs" ? "brief" : historyFilter === "evaluations" ? "evaluate" : matchingVersions[matchingVersions.length - 1]?.mode;
+                const briefOnly = latestMode === "brief";
+                const deterministicFirstScore = scoredVersions[0]?.mode === "evaluate" ? deterministicRoundOverallScore(scoredVersions[0]) : undefined;
+                const deterministicLatestScore = scoredVersions[scoredVersions.length - 1]?.mode === "evaluate"
+                  ? deterministicRoundOverallScore(scoredVersions[scoredVersions.length - 1])
+                  : undefined;
                 return (
                   <div key={session.id} className={`group flex items-start gap-1 rounded-xl ${activeSession?.id === session.id ? "bg-blue-50 ring-1 ring-blue-100" : "hover:bg-slate-50"}`}>
                     <div className="min-w-0 flex-1">
@@ -1822,13 +2063,13 @@ export default function Home() {
                       ) : (
                         <button type="button" onClick={() => restoreSession(session)} className="block min-w-0 w-full p-3 text-left">
                           <span className={`mb-1.5 inline-flex rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${latestMode === "brief" ? "bg-blue-50 text-blue-800" : "bg-slate-100 text-slate-700"}`}>
-                            {briefOnly ? "Brief" : latestMode === "brief" ? "Pre-design brief" : "Draft evaluation"}
+                            {latestMode === "brief" ? "Brief" : "Draft evaluation"}
                           </span>
                           <span className="block truncate text-sm font-semibold text-slate-800">{session.title}</span>
-                          <span className="mt-1 block text-xs text-slate-500">{session.versions.length} {session.versions.length === 1 ? "round" : "rounds"}</span>
-                          {!briefOnly && firstScore !== undefined && latestScore !== undefined && (
+                          <span className="mt-1 block text-xs text-slate-500">{matchingVersions.length} {matchingVersions.length === 1 ? "round" : "rounds"}</span>
+                          {!briefOnly && deterministicFirstScore !== undefined && deterministicLatestScore !== undefined && (
                             <span className="mt-1 inline-flex rounded-full bg-white px-2 py-1 text-xs font-bold text-blue-900 ring-1 ring-blue-100">
-                              {firstScore.toFixed(1)}{session.versions.length > 1 ? ` → ${latestScore.toFixed(1)}` : ""}
+                              {deterministicFirstScore.toFixed(1)}{scoredVersions.length > 1 ? ` → ${deterministicLatestScore.toFixed(1)}` : ""}
                             </span>
                           )}
                           <span className="mt-1 block truncate text-[11px] text-slate-400">{formatHistoryTimestamp(session.updatedAt)}</span>
@@ -1858,7 +2099,11 @@ export default function Home() {
                 );
               }) : (
                 <p className="px-3 py-8 text-center text-sm text-slate-500">
-                  {sessions.length ? "No sessions match this filter." : "Completed evaluation sessions will appear here on this device."}
+                  {historyFilter === "briefs"
+                    ? "No briefs yet"
+                    : historyFilter === "evaluations"
+                      ? "No evaluations yet"
+                      : "Completed evaluation sessions will appear here on this device."}
                 </p>
               )}
             </div>
@@ -1886,7 +2131,7 @@ export default function Home() {
               <div className="mb-7 grid grid-cols-2 rounded-xl bg-slate-100 p-1">
                 <button
                   type="button"
-                  onClick={() => { setMode("draft"); setError(""); }}
+                  onClick={() => { resetMediaAndWorkspaceState(); setMode("draft"); setError(""); }}
                   className={`rounded-lg px-3 py-3 text-sm font-bold transition ${mode === "draft" ? "bg-white text-[#0F172A] shadow-sm ring-1 ring-slate-200" : "text-slate-600 hover:text-slate-900"}`}
                 >
                   <span className="block">Evaluate Finished Draft</span>
@@ -1894,7 +2139,7 @@ export default function Home() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => { setMode("brief"); setError(""); }}
+                  onClick={() => { resetMediaAndWorkspaceState(); setMode("brief"); setError(""); }}
                   className={`rounded-lg px-3 py-3 text-sm font-bold transition ${mode === "brief" ? "bg-white text-[#0F172A] shadow-sm ring-1 ring-slate-200" : "text-slate-600 hover:text-slate-900"}`}
                 >
                   <span className="block">Ask Before Designing</span>
@@ -1948,9 +2193,30 @@ export default function Home() {
                             <FileBadge kind={selectedFileKind} />
                             <p className="mt-4 max-w-full truncate font-semibold text-slate-800">{file.name}</p>
                             <p className="mt-1 text-sm text-slate-500">{formatBytes(file.size)} · {file.type || "Unknown type"}</p>
+                            {selectedFileKind === "video" && (
+                              <div className="mt-3 w-full max-w-md rounded-xl border border-blue-100 bg-white p-4 text-left">
+                                <p className="text-xs font-semibold text-slate-700">
+                                  {detectedDurationSeconds === null ? "Detecting video runtime…" : `Detected runtime: ${formatDuration(detectedDurationSeconds)} (${Math.floor(detectedDurationSeconds)} seconds)`}
+                                </p>
+                                <label className="mt-3 flex items-center gap-2 text-xs font-semibold text-slate-700">
+                                  <input type="checkbox" checked={focusTimeRange} onChange={(event) => setFocusTimeRange(event.target.checked)} className="h-4 w-4 accent-[#1E3A8A]" />
+                                  Focus on a specific time range
+                                </label>
+                                {focusTimeRange && (
+                                  <div className="mt-3 grid grid-cols-2 gap-3">
+                                    <label className="text-xs font-semibold text-slate-700">Start
+                                      <input value={rangeStart} onChange={(event) => setRangeStart(event.target.value)} placeholder="0:00" className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                                    </label>
+                                    <label className="text-xs font-semibold text-slate-700">End
+                                      <input value={rangeEnd} onChange={(event) => setRangeEnd(event.target.value)} placeholder={detectedDurationSeconds === null ? "0:00" : formatDuration(detectedDurationSeconds)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                                    </label>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                             <div className="mt-5 flex gap-2">
                               <button type="button" onClick={() => fileInputRef.current?.click()} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">Replace file</button>
-                              <button type="button" onClick={() => setFile(null)} className="rounded-lg px-3 py-2 text-sm font-semibold text-slate-500 hover:bg-white">Remove</button>
+                              <button type="button" onClick={resetMediaAndWorkspaceState} className="rounded-lg px-3 py-2 text-sm font-semibold text-slate-500 hover:bg-white">Remove</button>
                             </div>
                           </>
                         ) : (
@@ -1989,7 +2255,7 @@ export default function Home() {
                     onChange={(event) => setBrief(event.target.value)}
                     rows={5}
                     maxLength={5000}
-                    placeholder="Example: A 30-second video to explain the new NEM application steps to homeowners and small businesses."
+                    placeholder="Example: A video to explain the new NEM application steps to homeowners and small businesses."
                     className="w-full resize-y rounded-xl border border-slate-300 p-4 text-sm leading-6 text-slate-800 placeholder:text-slate-400"
                   />
                   <div className="mt-4 max-w-sm">
@@ -2000,6 +2266,35 @@ export default function Home() {
                       <option>WhatsApp / Email Copy</option>
                     </select>
                   </div>
+                  {/video|promo/i.test(format) && (
+                    <div className="mt-4 max-w-sm">
+                      <label htmlFor="target-video-length" className="mb-2 block text-sm font-semibold text-slate-700">Target Video Length</label>
+                      <select
+                        id="target-video-length"
+                        value={targetVideoPreset}
+                        onChange={(event) => setTargetVideoPreset(event.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-800"
+                      >
+                        <option value="15">15s — Short / Reel</option>
+                        <option value="30">30s — Standard Promo</option>
+                        <option value="60">60s — Explainer</option>
+                        <option value="150">2–3 min — Walkthrough</option>
+                        <option value="custom">Custom</option>
+                      </select>
+                      {targetVideoPreset === "custom" && (
+                        <input
+                          type="number"
+                          min="5"
+                          max="3600"
+                          value={customTargetSeconds}
+                          onChange={(event) => setCustomTargetSeconds(event.target.value)}
+                          className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm"
+                          aria-label="Custom target video duration in seconds"
+                          placeholder="Duration in seconds"
+                        />
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2008,7 +2303,7 @@ export default function Home() {
                 <div className="mb-4 flex items-start gap-2">
                   <div>
                     <h2 className="font-bold text-slate-900">Persona perspectives</h2>
-                    <p className="mt-1 text-sm text-slate-500">Choose which result cards to display; all configured personas contribute to the evaluation.</p>
+                    <p className="mt-1 text-sm text-slate-500">Only checked personas are evaluated and averaged.</p>
                   </div>
                   <span className="group relative mt-0.5 text-slate-400" title="All configured personas are evaluated in one combined AI request.">
                     <CircleHelp size={17} />
@@ -2205,9 +2500,9 @@ export default function Home() {
                     </button>
                   </div>
                 )}
-                <p className="mt-1 text-sm text-slate-500">{activeSession.versions.length} {activeSession.versions.length === 1 ? "round" : "rounds"} · shown chronologically</p>
+                <p className="mt-1 text-sm text-slate-500">{visibleRounds.length} {visibleRounds.length === 1 ? "round" : "rounds"} · shown chronologically</p>
               </div>
-              <span className="rounded-full bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-900">{activeSession.versions.length} {activeSession.versions.length === 1 ? "revision" : "revisions"}</span>
+              <span className="rounded-full bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-900">{visibleRounds.length} {visibleRounds.length === 1 ? "revision" : "revisions"}</span>
             </div>
             {currentRound && (
               <>
@@ -2218,7 +2513,7 @@ export default function Home() {
                         type="button"
                         disabled={currentRoundIndex <= 0}
                         onClick={() => {
-                          const previous = activeSession.versions[currentRoundIndex - 1];
+                          const previous = visibleRounds[currentRoundIndex - 1];
                           if (previous) setActiveRoundNumber(previous.versionNumber);
                         }}
                         className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
@@ -2226,7 +2521,7 @@ export default function Home() {
                         <ChevronLeft size={15} /> Prev
                       </button>
                       <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto py-1" role="group" aria-label="Evaluation rounds">
-                        {activeSession.versions.map((version) => (
+                        {visibleRounds.map((version) => (
                           <button
                             key={version.versionNumber}
                             type="button"
@@ -2240,9 +2535,9 @@ export default function Home() {
                       </div>
                       <button
                         type="button"
-                        disabled={currentRoundIndex >= activeSession.versions.length - 1}
+                        disabled={currentRoundIndex >= visibleRounds.length - 1}
                         onClick={() => {
-                          const next = activeSession.versions[currentRoundIndex + 1];
+                          const next = visibleRounds[currentRoundIndex + 1];
                           if (next) setActiveRoundNumber(next.versionNumber);
                         }}
                         className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
@@ -2254,9 +2549,11 @@ export default function Home() {
                       <span className="text-xs text-slate-500">{formatHistoryTimestamp(currentRound.timestamp)}</span>
                       {currentRound.mode === "evaluate" && (
                         <span className="rounded-full bg-blue-50 px-2.5 py-1.5 text-xs font-bold text-blue-900">
-                          {currentRound.overallScore.toFixed(1)} / 10
+                          {(deterministicRoundOverallScore(currentRound) ?? 0).toFixed(1)} / 10
                           {previousRound?.mode === "evaluate" && (() => {
-                            const delta = Number((currentRound.overallScore - previousRound.overallScore).toFixed(1));
+                            const currentOverall = deterministicRoundOverallScore(currentRound) ?? 0;
+                            const previousOverall = deterministicRoundOverallScore(previousRound) ?? 0;
+                            const delta = Number((currentOverall - previousOverall).toFixed(1));
                             return ` (${delta > 0 ? "+" : ""}${delta.toFixed(1)} vs v${previousRound.versionNumber})`;
                           })()}
                         </span>
@@ -2264,7 +2561,7 @@ export default function Home() {
                       <button
                         type="button"
                         onClick={() => setCompareMode((enabled) => !enabled)}
-                        disabled={activeSession.versions.length < 2}
+                        disabled={visibleRounds.length < 2}
                         aria-pressed={compareMode}
                         className={`rounded-lg px-3 py-2 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${compareMode ? "bg-crimson text-white" : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"}`}
                       >
@@ -2284,7 +2581,7 @@ export default function Home() {
                           onChange={(event) => setCompareRoundNumbers((current) => ({ ...current, left: Number(event.target.value) }))}
                           className="mt-1 block min-w-28 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                         >
-                          {activeSession.versions.map((version) => <option key={version.versionNumber} value={version.versionNumber}>v{version.versionNumber}</option>)}
+                          {visibleRounds.map((version) => <option key={version.versionNumber} value={version.versionNumber}>v{version.versionNumber}</option>)}
                         </select>
                       </label>
                       <label className="text-xs font-semibold text-slate-700">
@@ -2294,15 +2591,17 @@ export default function Home() {
                           onChange={(event) => setCompareRoundNumbers((current) => ({ ...current, right: Number(event.target.value) }))}
                           className="mt-1 block min-w-28 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                         >
-                          {activeSession.versions.map((version) => <option key={version.versionNumber} value={version.versionNumber}>v{version.versionNumber}</option>)}
+                          {visibleRounds.map((version) => <option key={version.versionNumber} value={version.versionNumber}>v{version.versionNumber}</option>)}
                         </select>
                       </label>
                       {canCompareScores && (() => {
-                        const delta = Number((compareRightRound.overallScore - compareLeftRound.overallScore).toFixed(1));
+                        const leftOverall = deterministicRoundOverallScore(compareLeftRound) ?? 0;
+                        const rightOverall = deterministicRoundOverallScore(compareRightRound) ?? 0;
+                        const delta = Number((rightOverall - leftOverall).toFixed(1));
                         return (
                           <div className="ml-auto flex flex-wrap items-center gap-2">
                             <span className="text-lg font-extrabold text-navy">
-                              {compareLeftRound.overallScore.toFixed(1)} <ArrowRight size={16} className="mx-1 inline" /> {compareRightRound.overallScore.toFixed(1)}
+                              {leftOverall.toFixed(1)} <ArrowRight size={16} className="mx-1 inline" /> {rightOverall.toFixed(1)}
                             </span>
                             <span className={`rounded-full px-3 py-1.5 text-sm font-bold ${delta > 0 ? "bg-emerald-100 text-emerald-800" : delta < 0 ? "bg-rose-100 text-rose-800" : "bg-slate-200 text-slate-700"}`}>
                               {delta > 0 ? "+" : ""}{delta.toFixed(1)} pts
@@ -2348,7 +2647,7 @@ export default function Home() {
                 <EvaluationRound
                   key={`${activeSession.id}-${currentRound.versionNumber}`}
                   version={currentRound}
-                  previousScore={previousRound?.overallScore}
+                  previousScore={previousRound ? deterministicRoundOverallScore(previousRound) : undefined}
                   personas={personas}
                   onScoreModeChange={updateRoundScoreMode}
                   onTestDraft={testBlueprintDraft}

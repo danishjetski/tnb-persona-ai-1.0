@@ -1,4 +1,4 @@
-import type { EvaluationResult, PersonaId, PreDesignResult, ScoringPrecision } from "@/lib/types";
+import type { EvaluationResult, PersonaEvaluation, PersonaId, PreDesignResult, ScoringPrecision } from "@/lib/types";
 
 export type EvaluationMode = "evaluate" | "brief";
 export type MaterialType = "image" | "video" | "text" | "brief";
@@ -9,6 +9,10 @@ interface EvaluationVersionBase {
   materialType: MaterialType;
   materialTitle?: string;
   format?: string;
+  targetVideoDurationSeconds?: number;
+  detectedDurationSeconds?: number;
+  startTimeSeconds?: number;
+  endTimeSeconds?: number;
   fileName?: string;
   fileMimeType?: string;
   fileBlob?: Blob;
@@ -49,6 +53,56 @@ function storedStrings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
+export function normalizeEvaluationRound(version: EvaluationVersion): EvaluationVersion {
+  if (version.mode !== "evaluate") return version;
+
+  const rawResults: unknown = version.fullResults;
+  if (!isRecord(rawResults) || !Array.isArray(rawResults.evaluations)) return version;
+
+  const rawSelected = (version as unknown as Record<string, unknown>).selectedPersonas;
+  const evaluations: PersonaEvaluation[] = rawResults.evaluations.flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.personaId !== "string") return [];
+    return [{
+      personaId: entry.personaId,
+      hitScore: typeof entry.hitScore === "number" && Number.isFinite(entry.hitScore) ? entry.hitScore : 0,
+      immediateReaction: typeof entry.immediateReaction === "string" ? entry.immediateReaction : "",
+      whatWorks: storedStrings(entry.whatWorks),
+      whatFails: storedStrings(entry.whatFails),
+      timestampedObservations: storedStrings(entry.timestampedObservations),
+      idealHook: typeof entry.idealHook === "string" ? entry.idealHook : "",
+      mustHaves: storedStrings(entry.mustHaves),
+      avoid: storedStrings(entry.avoid),
+    }];
+  });
+
+  const legacyPersonaIds = evaluations
+    .map((entry) => entry.personaId)
+    .filter((id): id is string => typeof id === "string");
+  const selectedPersonas = Array.isArray(rawSelected)
+    ? rawSelected.filter((id): id is PersonaId => typeof id === "string")
+    : [...new Set(legacyPersonaIds)];
+  const selectedResults = evaluations.filter((entry) =>
+    selectedPersonas.includes(entry.personaId),
+  );
+  const overallScore = selectedResults.length
+    ? Number((
+        selectedResults.reduce((sum, entry) => sum + Number(entry.hitScore || 0), 0)
+        / selectedResults.length
+      ).toFixed(1))
+    : 0;
+
+  const normalizedFullResults = {
+    ...rawResults,
+    evaluations,
+  } as EvaluationResult;
+  return {
+    ...version,
+    selectedPersonas,
+    overallScore,
+    fullResults: normalizedFullResults,
+  };
+}
+
 function normalizeBriefVersion(version: EvaluationVersion): EvaluationVersion {
   if (version.mode !== "brief") return version;
 
@@ -81,12 +135,22 @@ function normalizeBriefVersion(version: EvaluationVersion): EvaluationVersion {
       : [],
   );
   const fallbackZones = /video|promo/i.test(version.format || "")
-    ? [
-      { label: "0–3s: Attention Hook", content: "Open with a clear visual and concise hook." },
-      { label: "3–10s: Workplace Problem / Context", content: "Show the relevant workplace context." },
-      { label: "10–25s: Solution & 3-Step Demo", content: "Demonstrate three clear actions." },
-      { label: "25–30s: Direct Access CTA & Governance/UAT Disclaimer", content: "Close with verified access guidance and the appropriate disclaimer." },
-    ]
+    ? (() => {
+      const duration = version.targetVideoDurationSeconds || 30;
+      const beatCount = duration <= 15 ? 3 : duration <= 30 ? 4 : duration <= 60 ? 6 : duration <= 150 ? 7 : 8;
+      return Array.from({ length: beatCount }, (_, index) => {
+        const start = Math.floor(duration * index / beatCount);
+        const end = index === beatCount - 1 ? duration : Math.floor(duration * (index + 1) / beatCount);
+        const label = index === 0
+          ? "Attention Hook"
+          : index === beatCount - 1
+            ? "Direct Access CTA & Governance/UAT Disclaimer"
+            : index === beatCount - 2
+              ? "Solution & 3-Step Demo"
+              : "Supporting Context";
+        return { label: `${start}–${end}s: ${label}`, content: "Open with a clear, practical visual and concise on-screen text." };
+      });
+    })()
     : /whatsapp|email/i.test(version.format || "")
       ? [
         { label: "Hook / Subject Line", content: "Lead with a clear, relevant hook." },
@@ -105,7 +169,7 @@ function normalizeBriefVersion(version: EvaluationVersion): EvaluationVersion {
     personaGuidance,
     preDesignBlueprint: {
       personaMustHaves: storedStrings(rawBlueprint.personaMustHaves),
-      visualWireframeZones: visualWireframeZones.length === 4 ? visualWireframeZones : fallbackZones,
+      visualWireframeZones: visualWireframeZones.length >= 3 && visualWireframeZones.length <= 8 ? visualWireframeZones : fallbackZones,
       readyToUseDraftCopy: typeof rawBlueprint.readyToUseDraftCopy === "string"
         ? rawBlueprint.readyToUseDraftCopy
         : version.textContent || "",
@@ -193,11 +257,13 @@ function runTransaction<T>(
 }
 
 export async function listEvaluationSessions(): Promise<EvaluationSession[]> {
-  const sessions = await runTransaction("readonly", (store) => store.getAll());
+  const sessions = await runTransaction<EvaluationSession[]>("readonly", (store) => store.getAll() as IDBRequest<EvaluationSession[]>);
   return sessions
     .map((session) => ({
       ...session,
-      versions: session.versions.map(normalizeBriefVersion),
+      versions: session.versions.map((version) =>
+        normalizeEvaluationRound(normalizeBriefVersion(version)),
+      ),
     }))
     .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
 }

@@ -82,7 +82,7 @@ export async function POST(request: Request) {
     }
     uploadedName = uploadedFile.name;
 
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + 50_000;
     let activeFile = uploadedFile;
     while (activeFile.state !== "ACTIVE" && Date.now() < deadline) {
       if (activeFile.state === "FAILED") {
@@ -93,7 +93,7 @@ export async function POST(request: Request) {
     }
 
     if (activeFile.state !== "ACTIVE") {
-      throw new Error("Gemini file processing did not finish within 30 seconds. Try a smaller or compressed file.");
+      throw new Error("Gemini file processing is taking longer than expected. Try a smaller or compressed file.");
     }
     if (!activeFile.uri) {
       throw new Error("Gemini marked the file active but did not return a file URI.");
