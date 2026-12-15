@@ -35,6 +35,7 @@ import {
 import {
   ChangeEvent,
   DragEvent,
+  FormEvent,
   KeyboardEvent as ReactKeyboardEvent,
   useEffect,
   useCallback,
@@ -44,16 +45,22 @@ import {
 } from "react";
 import PersonaStudio from "@/components/PersonaStudio";
 import {
-  clearEvaluationSessions,
-  deleteEvaluationSession,
   listEvaluationSessions,
-  restoreEvaluationSessions,
-  saveEvaluationSession,
-  updateSessionTitle,
   type EvaluationSession,
   type EvaluationVersion,
   type MaterialType,
 } from "@/lib/history-db";
+import { createClient } from "@/lib/supabase/client";
+import {
+  clearSupabaseSessions,
+  deleteSupabaseSession,
+  getProfile,
+  listSupabaseSessions,
+  renameSupabaseSession,
+  saveSupabaseSession,
+  type CreatorIdentity,
+  type Profile,
+} from "@/lib/supabase-history";
 import type {
   EvaluationResult,
   Mode,
@@ -1069,7 +1076,18 @@ export default function Home() {
   const [keySaveFailed, setKeySaveFailed] = useState(false);
   const [personaStudioOpen, setPersonaStudioOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [sessions, setSessions] = useState<EvaluationSession[]>([]);
+  const [sessions, setSessions] = useState<(EvaluationSession & { creator?: CreatorIdentity })[]>([]);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authUser, setAuthUser] = useState<{ id: string; email?: string } | null>(null);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [adminView, setAdminView] = useState(false);
+  const [localHistoryDetected, setLocalHistoryDetected] = useState(false);
+  const [importingHistory, setImportingHistory] = useState(false);
   const [historyFilter, setHistoryFilter] = useState<"all" | "evaluations" | "briefs">("all");
   const [activeSession, setActiveSession] = useState<EvaluationSession | null>(null);
   const [sessionGroupingOverride, setSessionGroupingOverride] = useState<"auto" | "continue" | "new">("auto");
@@ -1106,20 +1124,51 @@ export default function Home() {
   }, []);
 
   const refreshHistory = useCallback(async () => {
+    if (!authUser) {
+      setSessions([]);
+      return;
+    }
     try {
-      const refreshedSessions = await listEvaluationSessions();
+      const refreshedSessions = await listSupabaseSessions(adminView && profile?.role === "admin", authUser.id);
       setSessions(refreshedSessions);
       setHistoryStorageWarning("");
     } catch (reason) {
       console.error("Could not refresh evaluation sessions:", reason);
       setHistoryStorageWarning(reason instanceof Error ? reason.message : "Could not load saved evaluation sessions.");
     }
-  }, []);
+  }, [adminView, authUser, profile?.role]);
 
   useEffect(() => {
     const savedKey = window.localStorage.getItem("tnb-gemini-api-key") || "";
     setCustomApiKey(savedKey);
     setKeyDraft(savedKey);
+  }, []);
+
+  useEffect(() => {
+    const supabase = createClient();
+    let active = true;
+    supabase.auth.getSession().then(async ({ data }) => {
+      if (!active) return;
+      const user = data.session?.user ?? null;
+      setAuthUser(user ? { id: user.id, email: user.email } : null);
+      setProfile(user ? await getProfile(user.id).catch(() => null) : null);
+      setAuthLoading(false);
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange(async (_event, session) => {
+      if (!active) return;
+      const user = session?.user ?? null;
+      setAuthUser(user ? { id: user.id, email: user.email } : null);
+      setProfile(user ? await getProfile(user.id).catch(() => null) : null);
+      setAuthLoading(false);
+    });
+    listEvaluationSessions().then((local) => setLocalHistoryDetected(local.length > 0)).catch(() => setLocalHistoryDetected(false));
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
     void refreshHistory();
   }, [refreshHistory]);
 
@@ -1152,6 +1201,45 @@ export default function Home() {
       });
     return () => controller.abort();
   }, [handlePersonaProfilesChange]);
+
+  async function submitAuth(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setAuthBusy(true);
+    setAuthError("");
+    try {
+      const supabase = createClient();
+      const result = authMode === "signin"
+        ? await supabase.auth.signInWithPassword({ email: authEmail, password: authPassword })
+        : await supabase.auth.signUp({ email: authEmail, password: authPassword });
+      if (result.error) throw result.error;
+      if (authMode === "signup" && !result.data.session) {
+        setAuthError("Account created. Check your email to confirm your account, then sign in.");
+      }
+    } catch (reason) {
+      setAuthError(reason instanceof Error ? reason.message : "Authentication failed.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function signOut() {
+    await createClient().auth.signOut();
+  }
+
+  async function importLocalHistory() {
+    setImportingHistory(true);
+    setHistoryStorageWarning("");
+    try {
+      const localSessions = await listEvaluationSessions();
+      await Promise.all(localSessions.map((session) => saveSupabaseSession(session)));
+      setLocalHistoryDetected(false);
+      await refreshHistory();
+    } catch (reason) {
+      setHistoryStorageWarning(reason instanceof Error ? reason.message : "Could not import local history.");
+    } finally {
+      setImportingHistory(false);
+    }
+  }
 
   function authHeaders(): Record<string, string> {
     return customApiKey ? { "x-custom-api-key": customApiKey } : {};
@@ -1187,7 +1275,8 @@ export default function Home() {
 
     titleSaveInProgressRef.current = true;
     try {
-      const updatedSession = await updateSessionTitle(session.id, title);
+      await renameSupabaseSession(session.id, title);
+      const updatedSession = { ...session, title, updatedAt: new Date().toISOString() };
       setSessions((current) => [updatedSession, ...current.filter((item) => item.id !== updatedSession.id)]
         .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt)));
       setActiveSession((current) => current?.id === updatedSession.id ? updatedSession : current);
@@ -1299,12 +1388,12 @@ export default function Home() {
     setSessionGroupingOverride("auto");
     setMaterial(currentMaterial);
     try {
-      await saveEvaluationSession(updatedSession);
+      await saveSupabaseSession(updatedSession);
       setHistoryStorageWarning("");
       await refreshHistory();
     } catch (reason) {
       console.error("Could not save evaluation session:", reason);
-      setHistoryStorageWarning(reason instanceof Error ? reason.message : "The result is available, but this session could not be saved in IndexedDB.");
+      setHistoryStorageWarning(reason instanceof Error ? reason.message : "The result is available, but this session could not be saved in Supabase.");
     }
   }
 
@@ -1379,7 +1468,7 @@ export default function Home() {
 
   async function removeSession(id: string) {
     try {
-      await deleteEvaluationSession(id);
+      await deleteSupabaseSession(id);
       setSessions((current) => current.filter((session) => session.id !== id));
       if (activeSession?.id === id) {
         setActiveSession(null);
@@ -1402,7 +1491,8 @@ export default function Home() {
       versions: [...session.versions],
     }));
     try {
-      await clearEvaluationSessions();
+      if (!authUser) throw new Error("Sign in before clearing history.");
+      await clearSupabaseSessions(authUser.id);
       setUndoClearedSessions(snapshot);
       if (clearUndoTimeoutRef.current !== null) {
         window.clearTimeout(clearUndoTimeoutRef.current);
@@ -1428,7 +1518,7 @@ export default function Home() {
     if (!undoClearedSessions) return;
     const snapshot = undoClearedSessions;
     try {
-      await restoreEvaluationSessions(snapshot);
+      await Promise.all(snapshot.map((session) => saveSupabaseSession(session)));
       if (clearUndoTimeoutRef.current !== null) {
         window.clearTimeout(clearUndoTimeoutRef.current);
         clearUndoTimeoutRef.current = null;
@@ -1455,7 +1545,7 @@ export default function Home() {
     setSessions((current) => [updatedSession, ...current.filter((session) => session.id !== updatedSession.id)]
       .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt)));
     try {
-      await saveEvaluationSession(updatedSession);
+      await saveSupabaseSession(updatedSession);
     } catch (reason) {
       console.error("Could not update score display mode:", reason);
       setHistoryStorageWarning(reason instanceof Error ? reason.message : "Could not save the selected score display mode.");
@@ -1957,6 +2047,70 @@ export default function Home() {
     });
   }, [historyFilter, activeSession, activeRoundNumber, visibleRounds]);
 
+  if (authLoading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-slate-50">
+        <LoaderCircle className="animate-spin text-navy" size={28} />
+      </main>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-slate-50 px-5 py-10">
+        <section className="w-full max-w-md rounded-2xl border-t-4 border-crimson border-x border-b border-slate-200 bg-white p-7 shadow-xl">
+          <div className="mb-6">
+            <p className="text-xs font-bold uppercase tracking-[0.2em] text-crimson">TNB</p>
+            <h1 className="mt-2 text-2xl font-bold text-navy">GenAI Persona Evaluator</h1>
+            <p className="mt-2 text-sm text-slate-500">Sign in to access your workspace and synced evaluation history.</p>
+          </div>
+          <div className="mb-5 grid grid-cols-2 rounded-lg bg-slate-100 p-1">
+            {(["signin", "signup"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => { setAuthMode(mode); setAuthError(""); }}
+                className={`rounded-md px-3 py-2 text-sm font-semibold ${authMode === mode ? "bg-white text-navy shadow-sm" : "text-slate-500"}`}
+              >
+                {mode === "signin" ? "Sign In" : "Sign Up"}
+              </button>
+            ))}
+          </div>
+          <form onSubmit={submitAuth} className="space-y-4">
+            <label className="block text-sm font-semibold text-slate-700">
+              Email
+              <input
+                type="email"
+                required
+                autoComplete="email"
+                value={authEmail}
+                onChange={(event) => setAuthEmail(event.target.value)}
+                className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+              />
+            </label>
+            <label className="block text-sm font-semibold text-slate-700">
+              Password
+              <input
+                type="password"
+                required
+                minLength={6}
+                autoComplete={authMode === "signin" ? "current-password" : "new-password"}
+                value={authPassword}
+                onChange={(event) => setAuthPassword(event.target.value)}
+                className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+              />
+            </label>
+            {authError && <p role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{authError}</p>}
+            <button type="submit" disabled={authBusy} className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-crimson px-4 py-3 text-sm font-bold text-white hover:bg-[#B91C1C] disabled:opacity-60">
+              {authBusy && <LoaderCircle size={16} className="animate-spin" />}
+              {authMode === "signin" ? "Sign In" : "Create Account"}
+            </button>
+          </form>
+        </section>
+      </main>
+    );
+  }
+
   return (
     <main className="min-h-screen">
       <header className="sticky top-0 z-30 border-t-4 border-crimson border-b-2 border-blue-900/20 bg-white/95 backdrop-blur">
@@ -2000,6 +2154,15 @@ export default function Home() {
               <span>API Key</span>
               {customApiKey && <span className="h-2 w-2 rounded-full bg-emerald-500" aria-label="Custom key saved" />}
             </button>
+            <div className="hidden items-center gap-2 rounded-lg border border-slate-200 px-2.5 py-1.5 md:flex">
+              <div className="min-w-0">
+                <p className="max-w-36 truncate text-xs font-semibold text-slate-700">{authUser.email}</p>
+                <p className="text-[10px] font-bold uppercase tracking-wide text-blue-800">{profile?.role ?? "user"}</p>
+              </div>
+              <button type="button" onClick={() => void signOut()} className="rounded-md px-2 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-50">
+                Sign out
+              </button>
+            </div>
           </div>
         </div>
       </header>
@@ -2031,6 +2194,34 @@ export default function Home() {
                 Clear All
               </button>
             </div>
+            {(profile?.role === "admin" || localHistoryDetected) && (
+              <div className="space-y-2 border-b border-slate-100 p-3">
+                {profile?.role === "admin" && (
+                  <label className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700">
+                    <span>Admin View</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={adminView}
+                      onClick={() => setAdminView((current) => !current)}
+                      className={`relative h-5 w-9 rounded-full transition ${adminView ? "bg-crimson" : "bg-slate-300"}`}
+                    >
+                      <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition ${adminView ? "left-[18px]" : "left-0.5"}`} />
+                    </button>
+                  </label>
+                )}
+                {localHistoryDetected && (
+                  <button
+                    type="button"
+                    onClick={() => void importLocalHistory()}
+                    disabled={importingHistory}
+                    className="w-full rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-900 hover:bg-blue-100 disabled:opacity-60"
+                  >
+                    {importingHistory ? "Importing..." : "Import Local History"}
+                  </button>
+                )}
+              </div>
+            )}
             <div className="flex gap-1 border-b border-slate-100 px-3 py-2" role="group" aria-label="Filter evaluation history">
               {([
                 ["all", "All"],
@@ -2084,6 +2275,11 @@ export default function Home() {
                             {latestMode === "brief" ? "Brief" : "Draft evaluation"}
                           </span>
                           <span className="block truncate text-sm font-semibold text-slate-800">{session.title}</span>
+                          {adminView && session.creator && (
+                            <span className="mt-1 block truncate text-[11px] font-semibold text-blue-800">
+                              {session.creator.name || session.creator.email || "Team member"}
+                            </span>
+                          )}
                           <span className="mt-1 block text-xs text-slate-500">{matchingVersions.length} {matchingVersions.length === 1 ? "round" : "rounds"}</span>
                           {!briefOnly && deterministicFirstScore !== undefined && deterministicLatestScore !== undefined && (
                             <span className="mt-1 inline-flex rounded-full bg-white px-2 py-1 text-xs font-bold text-blue-900 ring-1 ring-blue-100">
@@ -2121,11 +2317,11 @@ export default function Home() {
                     ? "No briefs yet"
                     : historyFilter === "evaluations"
                       ? "No evaluations yet"
-                      : "Completed evaluation sessions will appear here on this device."}
+                      : "Completed evaluation sessions will appear here."}
                 </p>
               )}
             </div>
-            <p className="border-t border-slate-100 px-4 py-3 text-[11px] leading-4 text-slate-400">Sessions and reviewed materials are stored locally in this browser using IndexedDB.</p>
+            <p className="border-t border-slate-100 px-4 py-3 text-[11px] leading-4 text-slate-400">Sessions and rounds are synced securely with Supabase.</p>
             {historyStorageWarning && <p role="status" className="px-4 pb-3 text-xs text-rose-700">{historyStorageWarning}</p>}
           </aside>
         </>
@@ -2862,7 +3058,7 @@ function MaterialPreview({ material, previewUrl }: { material: Material; preview
         </div>
       )}
       <div className="flex items-center gap-2 border-t border-slate-100 px-5 py-3 text-xs text-slate-400">
-        <ShieldCheck size={14} /> Stored locally with this session
+        <ShieldCheck size={14} /> Synced with Supabase
       </div>
     </section>
   );
