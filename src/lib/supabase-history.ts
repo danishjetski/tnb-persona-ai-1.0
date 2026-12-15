@@ -13,7 +13,6 @@ export interface Profile {
   email?: string;
   name?: string;
   full_name?: string;
-  display_name?: string;
 }
 
 export interface CreatorIdentity {
@@ -28,7 +27,7 @@ function creatorIdentity(session: Record<string, unknown>, profiles: Map<string,
     email: typeof session.creator_email === "string" ? session.creator_email : profile?.email,
     name: typeof session.creator_name === "string"
       ? session.creator_name
-      : profile?.name || profile?.full_name || profile?.display_name,
+      : profile?.name || profile?.full_name,
   };
 }
 
@@ -36,7 +35,7 @@ export async function getProfile(userId: string): Promise<Profile | null> {
   const supabase = createClient();
   const { data, error } = await supabase
     .from("profiles")
-    .select("id, role, email, name, full_name, display_name")
+    .select("id, role, email, full_name")
     .eq("id", userId)
     .maybeSingle();
   if (error) throw error;
@@ -45,7 +44,8 @@ export async function getProfile(userId: string): Promise<Profile | null> {
     id: String(data.id),
     role: data.role === "admin" ? "admin" : "user",
     email: data.email ?? undefined,
-    name: data.name ?? data.full_name ?? data.display_name ?? undefined,
+    name: data.full_name ?? undefined,
+    full_name: data.full_name ?? undefined,
   };
 }
 
@@ -75,13 +75,14 @@ export async function listSupabaseSessions(adminView = false, userId?: string): 
     if (userIds.length) {
       const { data: profileRows } = await supabase
         .from("profiles")
-        .select("id, role, email, name, full_name, display_name")
+        .select("id, role, email, full_name")
         .in("id", userIds);
       profiles = new Map((profileRows ?? []).map((row) => [String(row.id), {
         id: String(row.id),
         role: row.role === "admin" ? "admin" : "user",
         email: row.email ?? undefined,
-        name: row.name ?? row.full_name ?? row.display_name ?? undefined,
+        name: row.full_name ?? undefined,
+        full_name: row.full_name ?? undefined,
       }]));
     }
   }
