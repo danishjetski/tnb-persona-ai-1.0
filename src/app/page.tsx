@@ -195,7 +195,6 @@ function parsePersonaProfiles(value: unknown): PersonaProfile[] {
 
 const acceptedExtensions = new Set(["png", "jpg", "jpeg", "webp", "txt", "pdf", "mp4", "mov", "webm"]);
 const maxFileSize = 2 * 1024 * 1024 * 1024;
-const directUploadLimit = 4 * 1024 * 1024;
 
 type Material = {
   name?: string;
@@ -1538,15 +1537,20 @@ export default function Home() {
   }
 
   function uploadWithProgress(uploadUrl: string, selectedFile: File) {
-    return new Promise<string>((resolve, reject) => {
+    return new Promise<{ fileName: string; fileUri?: string }>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("PUT", uploadUrl);
+      xhr.setRequestHeader("Content-Length", String(selectedFile.size));
       xhr.setRequestHeader("X-Goog-Upload-Offset", "0");
       xhr.setRequestHeader("X-Goog-Upload-Command", "upload, finalize");
       xhr.setRequestHeader("Content-Type", getFileMimeType(selectedFile));
       xhr.timeout = 30 * 60 * 1000;
       xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) setUploadProgress(Math.round((event.loaded / event.total) * 70));
+        if (event.lengthComputable) {
+          const percent = Math.round((event.loaded / event.total) * 100);
+          setUploadProgress(Math.min(70, percent));
+          setStatusText(`Uploading ${getFileKind(selectedFile)}: ${percent}%...`);
+        }
       };
       xhr.onerror = () => reject(new Error("Browser upload fallback failed: network or CORS error while reaching the AI service."));
       xhr.ontimeout = () => reject(new Error("Browser upload fallback timed out after 30 minutes."));
@@ -1568,10 +1572,21 @@ export default function Home() {
           return;
         }
         try {
-          const response = JSON.parse(xhr.responseText);
-          const fileName = response.file?.name || response.name;
-          if (typeof fileName !== "string") throw new Error("The AI service did not return a file name.");
-          resolve(fileName);
+          const response: unknown = JSON.parse(xhr.responseText);
+          if (!isRecord(response)) throw new Error("The AI service returned an invalid upload response.");
+          const file = isRecord(response.file) ? response.file : undefined;
+          const fileName = file && typeof file.name === "string"
+            ? file.name
+            : typeof response.name === "string"
+              ? response.name
+              : undefined;
+          const fileUri = file && typeof file.uri === "string"
+            ? file.uri
+            : typeof response.uri === "string"
+              ? response.uri
+              : undefined;
+          if (!fileName) throw new Error("The AI service did not return a file name.");
+          resolve({ fileName, fileUri });
         } catch (reason) {
           reject(reason instanceof Error ? new Error(sanitizeUserMessage(reason.message)) : new Error("The AI service returned an invalid upload response."));
         }
@@ -1581,9 +1596,9 @@ export default function Home() {
   }
 
   async function uploadViaResumable(selectedFile: File) {
-    setStatusText("Starting resumable AI service upload fallback");
+    setStatusText("Starting direct Gemini resumable upload...");
     const sessionResponse = await fetchWithTimeout(
-      "/api/upload-session",
+      "/api/upload/session",
       {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
@@ -1591,6 +1606,7 @@ export default function Home() {
           fileName: selectedFile.name,
           mimeType: getFileMimeType(selectedFile),
           fileSize: selectedFile.size,
+          apiKey: customApiKey || undefined,
         }),
       },
       30_000,
@@ -1604,19 +1620,23 @@ export default function Home() {
       throw new Error("The upload-session route returned an invalid response.");
     }
     setStatusText("Uploading through resumable fallback");
-    const fileName = await uploadWithProgress(session.uploadUrl, selectedFile);
+    setStatusText(`Uploading ${getFileKind(selectedFile)}: 0%...`);
+    const uploadedFile = await uploadWithProgress(session.uploadUrl, selectedFile);
+    const fileName = uploadedFile.fileName;
     setUploadProgress(72);
-    setStatusText("Waiting for the AI service to process the file");
+    setStatusText(getFileKind(selectedFile) === "video"
+      ? "Processing video with Gemini AI..."
+      : "Processing file with Gemini AI...");
 
-    for (let attempt = 0; attempt < 600; attempt += 1) {
+    for (let attempt = 0; attempt < 60; attempt += 1) {
       const statusResponse = await fetchWithTimeout(
-        "/api/file-status",
+        "/api/upload/status",
         {
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
-          body: JSON.stringify({ fileName }),
+          body: JSON.stringify({ fileNameResource: fileName, apiKey: customApiKey || undefined }),
         },
-        20_000,
+        300_000,
         "The uploaded-file status check timed out. Please retry with a smaller file.",
       );
       if (!statusResponse.ok) {
@@ -1640,67 +1660,19 @@ export default function Home() {
     throw new Error("File processing took too long. Please try again with a smaller file.");
   }
 
-  async function uploadViaServer(selectedFile: File) {
-    setStatusText("Uploading securely through the app server to the AI service");
-    setUploadProgress(20);
-    const formData = new FormData();
-    formData.set("file", selectedFile);
-    const response = await fetchWithTimeout(
-      "/api/upload",
-      {
-        method: "POST",
-        headers: authHeaders(),
-        body: formData,
-      },
-      60_000,
-      "The server upload timed out. Try a smaller or compressed file.",
-    );
-    if (!response.ok) {
-      throw new Error(await responseErrorMessage(response, "Server-side AI service upload failed"));
-    }
-    const data: unknown = await response.json();
-    if (
-      !isRecord(data) ||
-      typeof data.fileUri !== "string" ||
-      typeof data.name !== "string" ||
-      typeof data.mimeType !== "string"
-    ) {
-      throw new Error("The server upload route returned an invalid file reference.");
-    }
-    setUploadProgress(80);
-    setStatusText("The AI service has processed the uploaded file");
-    return { fileName: data.name, fileUri: data.fileUri, mimeType: data.mimeType };
-  }
-
   function uploadFallbackAdvice(selectedFile: File) {
-    const isLocal = ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);
-    if (!isLocal && selectedFile.size >= directUploadLimit) {
-      return "If this app is hosted on Vercel, compress videos below 4 MB to avoid its serverless request-body limit; for larger MP4 files, run the app locally (server uploads support up to 50 MB).";
+    if (selectedFile.size > maxFileSize) {
+      return "The file exceeds the 2 GB Gemini upload limit.";
     }
-    if (selectedFile.size > 50 * 1024 * 1024) {
-      return "The server upload limit is 50 MB. Compress the file or use the resumable fallback for a larger upload.";
-    }
-    return "Check the API key, network connection, file format and codec. Try compressing the video or running locally if this is a Vercel deployment.";
+    return "Check the API key, network connection, file format and codec.";
   }
 
   async function uploadLargeFile(selectedFile: File) {
-    let serverError = "";
-    if (selectedFile.size <= 50 * 1024 * 1024) {
-      try {
-        return await uploadViaServer(selectedFile);
-      } catch (reason) {
-        serverError = reason instanceof Error ? reason.message : "Unknown server upload error.";
-      }
-    } else {
-      serverError = "Server-side upload is limited to 50 MB.";
-    }
-
-    setStatusText("Server upload failed; trying the resumable fallback");
     try {
       return await uploadViaResumable(selectedFile);
     } catch (reason) {
       const fallbackError = reason instanceof Error ? reason.message : "Unknown resumable upload error.";
-      throw new Error(`Server-side upload failed: ${serverError} Resumable fallback failed: ${fallbackError} ${uploadFallbackAdvice(selectedFile)}`);
+      throw new Error(`Direct Gemini resumable upload failed: ${fallbackError} ${uploadFallbackAdvice(selectedFile)}`);
     }
   }
 
@@ -1766,7 +1738,7 @@ export default function Home() {
           }),
         };
         setUploadProgress(16);
-      } else if (file && file.size < directUploadLimit) {
+      } else if (file && getFileKind(file) === "text") {
         currentMaterial = { file, name: file.name, mimeType: getFileMimeType(file) };
         const formData = new FormData();
         formData.set("mode", "draft");
@@ -2484,7 +2456,7 @@ export default function Home() {
               </div>
               <div className="mt-7">
                 <div className="mb-2 flex justify-between text-xs font-medium text-slate-500">
-                  <span>{mode === "draft" && file && file.size >= directUploadLimit ? "Secure file processing" : "Combined analysis"}</span>
+                  <span>{mode === "draft" && file && getFileKind(file) !== "text" ? "Direct Gemini upload" : "Combined analysis"}</span>
                   <span>{uploadProgress}%</span>
                 </div>
                 <div className="h-2.5 overflow-hidden rounded-full bg-slate-100">
