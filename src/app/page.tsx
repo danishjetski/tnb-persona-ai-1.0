@@ -1650,7 +1650,7 @@ export default function Home() {
     if (candidate) acceptFile(candidate);
   }
 
-async function uploadWithProgress(uploadUrl: string, selectedFile: File) {
+  async function uploadWithProgress(uploadUrl: string, selectedFile: File) {
     const CHUNK_SIZE = Math.floor(3.5 * 1024 * 1024); // 3.5 MB (safely under Vercel's 4.5 MB limit)
     let offset = 0;
 
@@ -2153,15 +2153,17 @@ async function uploadWithProgress(uploadUrl: string, selectedFile: File) {
               <History size={16} />
               <span className="hidden sm:inline">History</span>
             </button>
-            <button
-              type="button"
-              onClick={() => setPersonaStudioOpen(true)}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              <SlidersHorizontal size={15} />
-              <span className="hidden sm:inline">Tune Personas</span>
-              <span className="sm:hidden">Tune</span>
-            </button>
+            {profile?.role === "admin" && (
+              <button
+                type="button"
+                onClick={() => setPersonaStudioOpen(true)}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <SlidersHorizontal size={15} />
+                <span className="hidden sm:inline">Tune Personas</span>
+                <span className="sm:hidden">Tune</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={openSettings}
@@ -2973,7 +2975,7 @@ async function uploadWithProgress(uploadUrl: string, selectedFile: File) {
         </div>
       )}
       <PersonaStudio
-        open={personaStudioOpen}
+        open={personaStudioOpen && profile?.role === "admin"}
         apiKey={customApiKey}
         onApiKeyError={() => {
           setKeyDraft(customApiKey);
