@@ -1650,63 +1650,56 @@ export default function Home() {
     if (candidate) acceptFile(candidate);
   }
 
-  function uploadWithProgress(uploadUrl: string, selectedFile: File) {
-    return new Promise<{ fileName: string; fileUri?: string }>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open("PUT", uploadUrl);
-      xhr.setRequestHeader("Content-Length", String(selectedFile.size));
-      xhr.setRequestHeader("X-Goog-Upload-Offset", "0");
-      xhr.setRequestHeader("X-Goog-Upload-Command", "upload, finalize");
-      xhr.setRequestHeader("Content-Type", getFileMimeType(selectedFile));
-      xhr.timeout = 30 * 60 * 1000;
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          const percent = Math.round((event.loaded / event.total) * 100);
-          setUploadProgress(Math.min(70, percent));
-          setStatusText(`Uploading ${getFileKind(selectedFile)}: ${percent}%...`);
+async function uploadWithProgress(uploadUrl: string, selectedFile: File) {
+    const CHUNK_SIZE = Math.floor(3.5 * 1024 * 1024); // 3.5 MB (safely under Vercel's 4.5 MB limit)
+    let offset = 0;
+
+    while (offset < selectedFile.size) {
+      const end = Math.min(offset + CHUNK_SIZE, selectedFile.size);
+      const chunk = selectedFile.slice(offset, end);
+      const isLastChunk = end >= selectedFile.size;
+      const command = isLastChunk ? "upload, finalize" : "upload";
+
+      const chunkRes = await fetchWithTimeout(
+        "/api/upload/chunk",
+        {
+          method: "POST",
+          headers: {
+            "x-upload-url": uploadUrl,
+            "x-upload-offset": String(offset),
+            "x-upload-command": command,
+            "Content-Type": "application/octet-stream",
+            ...authHeaders(),
+          },
+          body: chunk,
+        },
+        300_000,
+        "Chunk upload timed out. Please check your connection and try again.",
+      );
+
+      if (!chunkRes.ok) {
+        throw new Error(await responseErrorMessage(chunkRes, "AI service chunk upload failed"));
+      }
+
+      offset = end;
+      const percent = Math.round((offset / selectedFile.size) * 100);
+      setUploadProgress(Math.min(70, percent));
+      setStatusText(`Uploading ${getFileKind(selectedFile)}: ${percent}%...`);
+
+      if (isLastChunk) {
+        const chunkJson: unknown = await chunkRes.json();
+        const data = isRecord(chunkJson) && isRecord(chunkJson.data) ? chunkJson.data : undefined;
+        const fileObj = data && isRecord(data.file) ? data.file : data;
+        const fileName = fileObj && typeof fileObj.name === "string" ? fileObj.name : undefined;
+        const fileUri = fileObj && typeof fileObj.uri === "string" ? fileObj.uri : undefined;
+        if (!fileName) {
+          throw new Error("The AI service did not return a file name.");
         }
-      };
-      xhr.onerror = () => reject(new Error("Browser upload fallback failed: network or CORS error while reaching the AI service."));
-      xhr.ontimeout = () => reject(new Error("Browser upload fallback timed out after 30 minutes."));
-      xhr.onabort = () => reject(new Error("Browser upload fallback was interrupted."));
-      xhr.onload = () => {
-        if (xhr.status < 200 || xhr.status >= 300) {
-          let detail = xhr.responseText.trim();
-          try {
-            const body: unknown = JSON.parse(detail);
-            if (isRecord(body) && isRecord(body.error) && typeof body.error.message === "string") {
-              detail = body.error.message;
-            } else if (isRecord(body) && typeof body.error === "string") {
-              detail = body.error;
-            }
-          } catch {
-            detail = detail.replace(/\s+/g, " ").slice(0, 400);
-          }
-          reject(new Error(sanitizeUserMessage(`AI service resumable upload returned HTTP ${xhr.status}${detail ? `: ${detail}` : "."}`)));
-          return;
-        }
-        try {
-          const response: unknown = JSON.parse(xhr.responseText);
-          if (!isRecord(response)) throw new Error("The AI service returned an invalid upload response.");
-          const file = isRecord(response.file) ? response.file : undefined;
-          const fileName = file && typeof file.name === "string"
-            ? file.name
-            : typeof response.name === "string"
-              ? response.name
-              : undefined;
-          const fileUri = file && typeof file.uri === "string"
-            ? file.uri
-            : typeof response.uri === "string"
-              ? response.uri
-              : undefined;
-          if (!fileName) throw new Error("The AI service did not return a file name.");
-          resolve({ fileName, fileUri });
-        } catch (reason) {
-          reject(reason instanceof Error ? new Error(sanitizeUserMessage(reason.message)) : new Error("The AI service returned an invalid upload response."));
-        }
-      };
-      xhr.send(selectedFile);
-    });
+        return { fileName, fileUri };
+      }
+    }
+
+    throw new Error("Upload ended unexpectedly before finalizing.");
   }
 
   async function uploadViaResumable(selectedFile: File) {
