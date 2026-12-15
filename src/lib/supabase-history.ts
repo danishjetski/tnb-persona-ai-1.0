@@ -20,6 +20,15 @@ export interface CreatorIdentity {
   name?: string;
 }
 
+function toError(error: unknown, fallback: string): Error {
+  if (error instanceof Error) return error;
+  if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") {
+    const details = "details" in error && typeof error.details === "string" && error.details ? ` (${error.details})` : "";
+    return new Error(`${error.message}${details}`);
+  }
+  return new Error(fallback);
+}
+
 function creatorIdentity(session: Record<string, unknown>, profiles: Map<string, Profile>): CreatorIdentity {
   const userId = typeof session.user_id === "string" ? session.user_id : "";
   const profile = profiles.get(userId);
@@ -38,7 +47,7 @@ export async function getProfile(userId: string): Promise<Profile | null> {
     .select("id, role, email, full_name")
     .eq("id", userId)
     .maybeSingle();
-  if (error) throw error;
+  if (error) throw toError(error, "Could not load user profile.");
   if (!data) return null;
   return {
     id: String(data.id),
@@ -56,7 +65,7 @@ export async function listSupabaseSessions(adminView = false, userId?: string): 
     .select("id, user_id, title, created_at, updated_at, creator_email, creator_name");
   if (!adminView && userId) query = query.eq("user_id", userId);
   const { data: sessionRows, error: sessionError } = await query.order("updated_at", { ascending: false });
-  if (sessionError) throw sessionError;
+  if (sessionError) throw toError(sessionError, "Could not load evaluation sessions.");
 
   const rows = sessionRows ?? [];
   const sessionIds = rows.map((row) => row.id);
@@ -67,7 +76,7 @@ export async function listSupabaseSessions(adminView = false, userId?: string): 
         .in("session_id", sessionIds)
         .order("round_number", { ascending: true })
     : { data: [], error: null };
-  if (roundError) throw roundError;
+  if (roundError) throw toError(roundError, "Could not load evaluation rounds.");
 
   let profiles = new Map<string, Profile>();
   if (adminView) {
@@ -134,14 +143,18 @@ export async function saveSupabaseSession(session: EvaluationSession): Promise<v
   const { data: auth } = await supabase.auth.getUser();
   if (!auth.user) throw new Error("Sign in before saving evaluation history.");
 
+  const profile = await getProfile(auth.user.id).catch(() => null);
+
   const { error: sessionError } = await supabase.from("sessions").upsert({
     id: session.id,
     user_id: auth.user.id,
     title: session.title,
     created_at: session.createdAt,
     updated_at: session.updatedAt,
+    creator_email: auth.user.email ?? profile?.email ?? null,
+    creator_name: profile?.full_name ?? profile?.name ?? null,
   }, { onConflict: "id" });
-  if (sessionError) throw sessionError;
+  if (sessionError) throw toError(sessionError, "Could not save evaluation session.");
 
   const rounds = session.versions.map((version) => ({
     session_id: session.id,
@@ -168,7 +181,7 @@ export async function saveSupabaseSession(session: EvaluationSession): Promise<v
     const { error: roundError } = await supabase
       .from("rounds")
       .upsert(rounds, { onConflict: "session_id,round_number" });
-    if (roundError) throw roundError;
+    if (roundError) throw toError(roundError, "Could not save evaluation round.");
   }
 }
 
@@ -178,23 +191,26 @@ export async function renameSupabaseSession(id: string, title: string): Promise<
     .from("sessions")
     .update({ title, updated_at: new Date().toISOString() })
     .eq("id", id);
-  if (error) throw error;
+  if (error) throw toError(error, "Could not rename evaluation session.");
 }
 
 export async function deleteSupabaseSession(id: string): Promise<void> {
   const supabase = createClient();
-  await supabase.from("rounds").delete().eq("session_id", id);
+  const { error: roundsError } = await supabase.from("rounds").delete().eq("session_id", id);
+  if (roundsError) throw toError(roundsError, "Could not delete session rounds.");
   const { error } = await supabase.from("sessions").delete().eq("id", id);
-  if (error) throw error;
+  if (error) throw toError(error, "Could not delete evaluation session.");
 }
 
 export async function clearSupabaseSessions(userId: string): Promise<void> {
   const supabase = createClient();
-  const { data } = await supabase.from("sessions").select("id").eq("user_id", userId);
+  const { data, error: fetchError } = await supabase.from("sessions").select("id").eq("user_id", userId);
+  if (fetchError) throw toError(fetchError, "Could not load sessions to clear.");
   const ids = (data ?? []).map((row) => row.id);
   if (ids.length) {
-    await supabase.from("rounds").delete().in("session_id", ids);
+    const { error: roundsError } = await supabase.from("rounds").delete().in("session_id", ids);
+    if (roundsError) throw toError(roundsError, "Could not delete session rounds.");
   }
   const { error } = await supabase.from("sessions").delete().eq("user_id", userId);
-  if (error) throw error;
+  if (error) throw toError(error, "Could not clear evaluation sessions.");
 }
