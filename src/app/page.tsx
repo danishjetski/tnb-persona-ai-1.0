@@ -47,6 +47,7 @@ import {
   clearEvaluationSessions,
   deleteEvaluationSession,
   listEvaluationSessions,
+  restoreEvaluationSessions,
   saveEvaluationSession,
   updateSessionTitle,
   type EvaluationSession,
@@ -737,7 +738,7 @@ function PreDesignBlueprintCard({
 }) {
   const [draftCopy, setDraftCopy] = useState(blueprint.readyToUseDraftCopy);
   const isVideo = /video|promo/i.test(format);
-  const isMessage = /whatsapp|email/i.test(format);
+  const isMessage = /text|whatsapp|email/i.test(format);
 
   useEffect(() => {
     setDraftCopy(blueprint.readyToUseDraftCopy);
@@ -802,7 +803,7 @@ function PreDesignBlueprintCard({
               <div className="mb-4 flex items-center gap-2 border-b border-slate-100 pb-3">
                 <div className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-900 text-xs font-bold text-white">T</div>
                 <div>
-                  <p className="text-xs font-bold text-slate-800">{/email/i.test(format) ? "Email preview" : "WhatsApp preview"}</p>
+                  <p className="text-xs font-bold text-slate-800">{/email/i.test(format) ? "Email preview" : /text/i.test(format) ? "Text preview" : "WhatsApp preview"}</p>
                   <p className="text-[10px] text-slate-500">Mobile-friendly message layout</p>
                 </div>
               </div>
@@ -1079,10 +1080,12 @@ export default function Home() {
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [sessionTitleDraft, setSessionTitleDraft] = useState("");
   const [historyStorageWarning, setHistoryStorageWarning] = useState("");
+  const [undoClearedSessions, setUndoClearedSessions] = useState<EvaluationSession[] | null>(null);
   const [personaPreset, setPersonaPreset] = useState("all");
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const sessionTitleInputRef = useRef<HTMLInputElement>(null);
+  const clearUndoTimeoutRef = useRef<number | null>(null);
   const titleSaveInProgressRef = useRef(false);
   const cancelTitleBlurRef = useRef(false);
   const personaOptionsRef = useRef<PersonaOption[]>([]);
@@ -1103,21 +1106,33 @@ export default function Home() {
     setPersonaLoadError("");
   }, []);
 
+  const refreshHistory = useCallback(async () => {
+    try {
+      const refreshedSessions = await listEvaluationSessions();
+      setSessions(refreshedSessions);
+      setHistoryStorageWarning("");
+    } catch (reason) {
+      console.error("Could not refresh evaluation sessions:", reason);
+      setHistoryStorageWarning(reason instanceof Error ? reason.message : "Could not load saved evaluation sessions.");
+    }
+  }, []);
+
   useEffect(() => {
     const savedKey = window.localStorage.getItem("tnb-gemini-api-key") || "";
     setCustomApiKey(savedKey);
     setKeyDraft(savedKey);
-    listEvaluationSessions()
-      .then(setSessions)
-      .catch((reason: unknown) => {
-        console.error("Could not load evaluation sessions:", reason);
-        setHistoryStorageWarning(reason instanceof Error ? reason.message : "Could not load saved evaluation sessions.");
-      });
-  }, []);
+    void refreshHistory();
+  }, [refreshHistory]);
 
   useEffect(() => {
     if (renamingSessionId) sessionTitleInputRef.current?.focus();
   }, [renamingSessionId]);
+
+  useEffect(() => () => {
+    if (clearUndoTimeoutRef.current !== null) {
+      window.clearTimeout(clearUndoTimeoutRef.current);
+    }
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1283,14 +1298,15 @@ export default function Home() {
     setSessions((current) => [updatedSession, ...current.filter((session) => session.id !== updatedSession.id)]
       .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt)));
     setSessionGroupingOverride("auto");
+    setMaterial(currentMaterial);
     try {
       await saveEvaluationSession(updatedSession);
       setHistoryStorageWarning("");
+      await refreshHistory();
     } catch (reason) {
       console.error("Could not save evaluation session:", reason);
       setHistoryStorageWarning(reason instanceof Error ? reason.message : "The result is available, but this session could not be saved in IndexedDB.");
     }
-    setMaterial(currentMaterial);
   }
 
   function restoreSession(session: EvaluationSession) {
@@ -1381,8 +1397,21 @@ export default function Home() {
   }
 
   async function removeAllSessions() {
+    if (!window.confirm("Clear all evaluation and brief history?")) return;
+    const snapshot = sessions.map((session) => ({
+      ...session,
+      versions: [...session.versions],
+    }));
     try {
       await clearEvaluationSessions();
+      setUndoClearedSessions(snapshot);
+      if (clearUndoTimeoutRef.current !== null) {
+        window.clearTimeout(clearUndoTimeoutRef.current);
+      }
+      clearUndoTimeoutRef.current = window.setTimeout(() => {
+        setUndoClearedSessions(null);
+        clearUndoTimeoutRef.current = null;
+      }, 10_000);
       setSessions([]);
       setActiveSession(null);
       setActiveRoundNumber(null);
@@ -1393,6 +1422,23 @@ export default function Home() {
     } catch (reason) {
       console.error("Could not clear evaluation sessions:", reason);
       setHistoryStorageWarning(reason instanceof Error ? reason.message : "Could not clear saved sessions.");
+    }
+  }
+
+  async function undoClearSessions() {
+    if (!undoClearedSessions) return;
+    const snapshot = undoClearedSessions;
+    try {
+      await restoreEvaluationSessions(snapshot);
+      if (clearUndoTimeoutRef.current !== null) {
+        window.clearTimeout(clearUndoTimeoutRef.current);
+        clearUndoTimeoutRef.current = null;
+      }
+      setUndoClearedSessions(null);
+      await refreshHistory();
+    } catch (reason) {
+      console.error("Could not restore cleared evaluation sessions:", reason);
+      setHistoryStorageWarning(reason instanceof Error ? reason.message : "Could not restore cleared sessions.");
     }
   }
 
@@ -1989,7 +2035,7 @@ export default function Home() {
       {historyOpen && (
         <>
           <button type="button" aria-label="Close history sidebar" onClick={() => setHistoryOpen(false)} className="fixed inset-x-0 bottom-0 top-[76px] z-30 bg-slate-950/30 lg:hidden" />
-          <aside id="evaluation-history-sidebar" className="fixed bottom-0 left-0 top-[76px] z-40 flex w-[min(88vw,320px)] flex-col border-r border-slate-200 bg-white shadow-xl lg:z-20 lg:shadow-md">
+          <aside id="evaluation-history-sidebar" className="fixed bottom-0 left-0 top-[76px] z-40 flex w-[calc(100vw-24px)] max-w-[320px] flex-col border-r border-slate-200 bg-white shadow-xl lg:z-20 lg:shadow-md">
             <div className="flex items-center justify-between border-b border-slate-100 p-4">
               <h2 className="font-bold text-slate-900">Evaluation history</h2>
               <button type="button" onClick={() => setHistoryOpen(false)} className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 lg:hidden" aria-label="Close history">
@@ -2262,9 +2308,12 @@ export default function Home() {
                     <label htmlFor="format" className="mb-2 block text-sm font-semibold text-slate-700">Planned format</label>
                     <select id="format" value={format} onChange={(event) => setFormat(event.target.value)} className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-800">
                       <option>Poster / Banner</option>
-                      <option>Short Promo Video</option>
-                      <option>WhatsApp / Email Copy</option>
+                      <option>Promotional Video</option>
+                      <option>Text</option>
                     </select>
+                    {format === "Text" && (
+                      <p className="mt-2 text-xs leading-5 text-slate-500">Captions, announcements, greetings (such as Hari Raya messages), and short copy.</p>
+                    )}
                   </div>
                   {/video|promo/i.test(format) && (
                     <div className="mt-4 max-w-sm">
@@ -2406,6 +2455,11 @@ export default function Home() {
                     {mode === "brief" ? "Get Pre-Design Brief" : "Evaluate with TNB Personas"}
                     <ArrowRight size={16} />
                   </button>
+                  {mode === "brief" && (
+                    <p className="mt-3 text-xs leading-5 text-slate-500">
+                      Tip: You can keep iterating in this same thread to refine your brief, or click New Chat in the sidebar to start a separate topic.
+                    </p>
+                  )}
                 </div>
               </div>
             </section>
@@ -2714,6 +2768,18 @@ export default function Home() {
           </section>
         </div>
       )}
+      {undoClearedSessions && (
+        <div className="fixed bottom-4 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-4 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-sm text-white shadow-xl" role="status" aria-live="polite">
+          <span>History cleared.</span>
+          <button
+            type="button"
+            onClick={undoClearSessions}
+            className="rounded-md bg-white px-3 py-1.5 font-bold text-slate-900 hover:bg-slate-100"
+          >
+            Undo
+          </button>
+        </div>
+      )}
       <PersonaStudio
         open={personaStudioOpen}
         apiKey={customApiKey}
@@ -2811,7 +2877,7 @@ function MaterialPreview({ material, previewUrl }: { material: Material; preview
           <img src={previewUrl} alt={`Preview of ${title}`} className="max-h-[330px] max-w-full rounded-lg object-contain" />
         </div>
       ) : previewUrl && fileKind === "video" ? (
-        <video src={previewUrl} controls className="max-h-[360px] w-full bg-slate-950" aria-label={`Preview of ${title}`} />
+        <video src={previewUrl} controls className="mx-auto max-h-[420px] w-auto max-w-full rounded-lg bg-slate-950 object-contain" aria-label={`Preview of ${title}`} />
       ) : (
         <div className="max-h-[360px] min-h-48 overflow-auto p-5">
           <div className="mb-3 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-400">

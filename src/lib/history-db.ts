@@ -151,7 +151,7 @@ function normalizeBriefVersion(version: EvaluationVersion): EvaluationVersion {
         return { label: `${start}–${end}s: ${label}`, content: "Open with a clear, practical visual and concise on-screen text." };
       });
     })()
-    : /whatsapp|email/i.test(version.format || "")
+    : /text|whatsapp|email/i.test(version.format || "")
       ? [
         { label: "Hook / Subject Line", content: "Lead with a clear, relevant hook." },
         { label: "3-Bullet Key Info", content: "Present the essential information in three short bullets." },
@@ -335,4 +335,40 @@ export function deleteEvaluationSession(id: string): Promise<undefined> {
 
 export function clearEvaluationSessions(): Promise<undefined> {
   return runTransaction("readwrite", (store) => store.clear());
+}
+
+export async function restoreEvaluationSessions(sessions: EvaluationSession[]): Promise<undefined> {
+  return openDatabase().then((database) => new Promise<undefined>((resolve, reject) => {
+    let transaction: IDBTransaction;
+    try {
+      transaction = database.transaction(sessionsStoreName, "readwrite");
+    } catch (reason) {
+      database.close();
+      reject(reason instanceof Error ? reason : new Error("Could not start evaluation history restoration."));
+      return;
+    }
+
+    const store = transaction.objectStore(sessionsStoreName);
+    sessions.forEach((session) => {
+      store.put({
+        ...session,
+        versions: session.versions.map((version) =>
+          normalizeEvaluationRound(normalizeBriefVersion(version)),
+        ),
+      });
+    });
+
+    transaction.onabort = () => {
+      database.close();
+      reject(transaction.error || new Error("Evaluation history restoration was aborted."));
+    };
+    transaction.onerror = () => {
+      database.close();
+      reject(transaction.error || new Error("Could not restore evaluation history."));
+    };
+    transaction.oncomplete = () => {
+      database.close();
+      resolve(undefined);
+    };
+  }));
 }
