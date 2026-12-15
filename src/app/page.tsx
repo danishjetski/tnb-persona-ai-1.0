@@ -200,7 +200,7 @@ function parsePersonaProfiles(value: unknown): PersonaProfile[] {
   }));
 }
 
-const acceptedExtensions = new Set(["png", "jpg", "jpeg", "webp", "txt", "pdf", "mp4", "mov", "webm"]);
+const acceptedExtensions = new Set(["png", "jpg", "jpeg", "webp", "txt", "pdf", "mp4", "mov", "webm", "pptx", "docx"]);
 const maxFileSize = 2 * 1024 * 1024 * 1024;
 
 type Material = {
@@ -223,6 +223,8 @@ function getFileKind(file?: File) {
   if (file.type.startsWith("image/") || ["png", "jpg", "jpeg", "webp"].includes(extension || "")) return "image";
   if (file.type.startsWith("video/") || ["mp4", "mov", "webm"].includes(extension || "")) return "video";
   if (file.type === "application/pdf" || extension === "pdf") return "pdf";
+  if (file.type === "application/vnd.openxmlformats-officedocument.presentationml.presentation" || extension === "pptx") return "pptx";
+  if (file.type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || extension === "docx") return "docx";
   return "text";
 }
 
@@ -237,6 +239,8 @@ function getFileMimeType(file: File) {
     mp4: "video/mp4",
     mov: "video/quicktime",
     webm: "video/webm",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   };
   if (Object.values(mimeTypes).includes(file.type)) return file.type;
   const extension = file.name.split(".").pop()?.toLowerCase();
@@ -1051,6 +1055,7 @@ export default function Home() {
   const [personaLoadError, setPersonaLoadError] = useState("");
   const [draftInput, setDraftInput] = useState<"file" | "text">("file");
   const [file, setFile] = useState<File | null>(null);
+  const [documentSummary, setDocumentSummary] = useState<{ fileType: "PPTX Deck" | "DOCX Document"; count: number; countLabel: "slides" | "sections" } | null>(null);
   const [draftText, setDraftText] = useState("");
   const [brief, setBrief] = useState("");
   const [format, setFormat] = useState("Poster / Banner");
@@ -1554,6 +1559,7 @@ export default function Home() {
 
   function resetMediaAndWorkspaceState() {
     setFile(null);
+    setDocumentSummary(null);
     setDraftText("");
     setBrief("");
     setFormat("Poster / Banner");
@@ -1569,7 +1575,7 @@ export default function Home() {
   function acceptFile(candidate: File) {
     const extension = candidate.name.split(".").pop()?.toLowerCase() || "";
     if (!acceptedExtensions.has(extension)) {
-      setError("Choose a PNG, JPG, WEBP, PDF, TXT, MP4, MOV or WEBM file.");
+      setError("Choose a PNG, JPG, WEBP, PDF, TXT, PPTX, DOCX, MP4, MOV or WEBM file.");
       return;
     }
     if (candidate.size === 0 || candidate.size > maxFileSize) {
@@ -1579,6 +1585,24 @@ export default function Home() {
     setError("");
     resetMediaAndWorkspaceState();
     setFile(candidate);
+    setDocumentSummary(null);
+    if (extension === "pptx" || extension === "docx") {
+      const formData = new FormData();
+      formData.set("file", candidate);
+      void fetch("/api/document-preview", { method: "POST", body: formData, headers: authHeaders() })
+        .then(async (response) => {
+          const data: unknown = await response.json();
+          if (!response.ok || !isRecord(data)) {
+            throw new Error(isRecord(data) && typeof data.error === "string" ? data.error : "Could not extract this document.");
+          }
+          if (data.fileType === "PPTX Deck" && typeof data.slideCount === "number") {
+            setDocumentSummary({ fileType: "PPTX Deck", count: data.slideCount, countLabel: "slides" });
+          } else if (data.fileType === "DOCX Document" && typeof data.sectionCount === "number") {
+            setDocumentSummary({ fileType: "DOCX Document", count: data.sectionCount, countLabel: "sections" });
+          }
+        })
+        .catch((reason) => setError(reason instanceof Error ? reason.message : "Could not extract this document."));
+    }
     if (candidate.type.startsWith("video/") || /\.(mp4|mov|webm)$/i.test(candidate.name)) {
       const objectUrl = URL.createObjectURL(candidate);
       const video = document.createElement("video");
@@ -1828,7 +1852,7 @@ export default function Home() {
           }),
         };
         setUploadProgress(16);
-      } else if (file && getFileKind(file) === "text") {
+      } else if (file && ["text", "pptx", "docx"].includes(getFileKind(file))) {
         currentMaterial = { file, name: file.name, mimeType: getFileMimeType(file) };
         const formData = new FormData();
         formData.set("mode", "draft");
@@ -2391,7 +2415,7 @@ export default function Home() {
                       <input
                         ref={fileInputRef}
                         type="file"
-                        accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.mp4,.mov,.webm,image/png,image/jpeg,image/webp,application/pdf,text/plain,video/mp4,video/quicktime,video/webm"
+                        accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.pptx,.docx,.mp4,.mov,.webm,image/png,image/jpeg,image/webp,application/pdf,text/plain,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.wordprocessingml.document,video/mp4,video/quicktime,video/webm"
                         className="sr-only"
                         onChange={onFileChange}
                       />
@@ -2407,6 +2431,13 @@ export default function Home() {
                             <FileBadge kind={selectedFileKind} />
                             <p className="mt-4 max-w-full truncate font-semibold text-slate-800">{file.name}</p>
                             <p className="mt-1 text-sm text-slate-500">{formatBytes(file.size)} · {file.type || "Unknown type"}</p>
+                            {documentSummary && (
+                              <div className="mt-3 flex items-center gap-2 rounded-full border border-blue-200 bg-white px-3 py-1.5 text-xs font-semibold text-blue-900">
+                                <span>{documentSummary.fileType}</span>
+                                <span aria-hidden="true">·</span>
+                                <span>{documentSummary.count} {documentSummary.countLabel}</span>
+                              </div>
+                            )}
                             {selectedFileKind === "video" && (
                               <div className="mt-3 w-full max-w-md rounded-xl border border-blue-100 bg-white p-4 text-left">
                                 <p className="text-xs font-semibold text-slate-700">
@@ -2437,8 +2468,8 @@ export default function Home() {
                           <>
                             <div className="mb-4 rounded-2xl bg-blue-100 p-4 text-blue-900"><Upload size={24} /></div>
                             <p className="font-semibold text-slate-800">Drag a file here, or <button type="button" onClick={() => fileInputRef.current?.click()} className="text-blue-800 underline underline-offset-2">browse files</button></p>
-                            <p className="mt-2 text-sm text-slate-500">PNG, JPG, WEBP, PDF, TXT, MP4, MOV or WEBM · up to 2 GB</p>
-                            <p className="mt-1 text-xs text-slate-400">Files over 4 MB use a secure upload flow to bypass the app server’s request-size limit.</p>
+                            <p className="mt-2 text-sm text-slate-500">PNG, JPG, WEBP, PDF, TXT, PPTX, DOCX, MP4, MOV or WEBM · up to 2 GB</p>
+                            <p className="mt-1 text-xs text-slate-400">PPTX and DOCX files are parsed locally for slide or section-level critique.</p>
                           </>
                         )}
                       </div>

@@ -14,6 +14,8 @@ const allowedMimeTypes = new Set([
   "video/mp4",
   "video/quicktime",
   "video/webm",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 ]);
 const mimeByExtension: Record<string, string> = {
   png: "image/png",
@@ -25,6 +27,8 @@ const mimeByExtension: Record<string, string> = {
   mp4: "video/mp4",
   mov: "video/quicktime",
   webm: "video/webm",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 };
 
 function getMimeType(file: File) {

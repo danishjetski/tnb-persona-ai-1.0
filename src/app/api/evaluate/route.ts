@@ -1,6 +1,7 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { NextResponse } from "next/server";
 import { readPersonaProfiles } from "@/lib/persona-files";
+import { parseOfficeDocument } from "@/lib/documentParser";
 import type {
   EvaluationResult,
   PersonaBriefGuidance,
@@ -213,6 +214,8 @@ const allowedMimeTypes = new Set([
   "video/mp4",
   "video/quicktime",
   "video/webm",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 ]);
 const mimeByExtension: Record<string, string> = {
   png: "image/png",
@@ -224,6 +227,8 @@ const mimeByExtension: Record<string, string> = {
   mp4: "video/mp4",
   mov: "video/quicktime",
   webm: "video/webm",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 };
 
 function getMimeType(fileName: string, providedMimeType: string) {
@@ -410,6 +415,13 @@ function validatePreDesignResult(value: unknown, selectedPersonaIds: PersonaId[]
 
 function getPrompt(material: RequestMaterial, personas: PersonaProfile[]) {
   const isBrief = material.mode === "brief";
+  const isPptx = material.mimeType === "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+  const isDocx = material.mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  const documentEvaluationInstructions = isPptx
+    ? "DOCUMENT TYPE: PPTX DECK. Evaluate slide density, visual and information hierarchy, executive readability, slide sequencing, bullet length, and whether speaker notes contain useful detail without overcrowding slides. Refer to findings with [Slide N] labels. Check for TNB PDPA/PII, confidentiality markings, and governance/UAT disclaimers where relevant."
+    : isDocx
+      ? "DOCUMENT TYPE: DOCX DOCUMENT. Evaluate section clarity, heading hierarchy, paragraph and table readability, executive scanability, and logical document flow. Refer to findings with [Section: Name] labels. Check for TNB PDPA/PII, confidentiality markings, and governance/UAT disclaimers where relevant."
+      : "";
   const scoreGuidance =
     material.scoringPrecision === "half"
       ? "Score every persona from 1.0 to 10.0 using only 0.5 increments (for example 6.5, 7.0 or 7.5)."
@@ -455,7 +467,7 @@ Write readyToUseDraftCopy as complete, ready-to-send natural Bahasa Melayu or bi
     : `Write readyToUseDraftCopy in natural, polished TNB-appropriate Bahasa Melayu or bilingual language. Use a clear headline or subject/hook, exactly three concise and actionable bullet steps, a direct mobile-friendly CTA, and a suitable governance/UAT disclaimer. Never invent a URL or factual details. If no verified link is supplied, use [Pautan rasmi TNB] and explicitly ask the owner to verify phone access and VPN requirements before circulation. Do not claim the concept is approved; optimize for clear, useful copy that satisfies selected personas and applicable policy rules.`;
   const task = isBrief
     ? `MODE: PURE PRE-DESIGN BLUEPRINT — NO EVALUATION OR GRADING\nAnalyze the proposed ${format} concept. Return only two structured sections: personaGuidance for each selected persona and preDesignBlueprint. Do not return evaluations, evaluation summaries, strengths/weaknesses grading, readiness, scores, ratings, pass/fail results, or any numeric assessment. ${briefFormatInstructions}\n\n${briefCopyInstructions}\n\nDesigner concept: ${material.brief}`
-    : `MODE: FINISHED DRAFT EVALUATION\nReview the provided communication material. For each persona, give a realistic immediate reaction, score it from 1.0 to 10.0 using the requested precision, what works, what fails or needs fixing, and concrete timestamped observations grounded in the actual timeline. Be specific and actionable.\nVideo metadata: detectedDurationSeconds=${material.detectedDurationSeconds ?? "not supplied"}, startTimeSeconds=${material.startTimeSeconds ?? 0}, endTimeSeconds=${material.endTimeSeconds ?? material.detectedDurationSeconds ?? "full duration"}. Calibrate pacing, hook strength and depth to the real runtime; do not judge a long walkthrough as an advertisement and do not invent timestamps outside the actual timeline. If a custom range is supplied, focus observations on that segment and include observations as “[MM:SS]” or “[H:MM:SS]” timestamp labels.\nContext or pasted material: ${material.text || "(Review the attached material.)"}`;
+    : `MODE: FINISHED DRAFT EVALUATION\nReview the provided communication material. For each persona, give a realistic immediate reaction, score it from 1.0 to 10.0 using the requested precision, what works, what fails or needs fixing, and concrete observations grounded in the actual material. Be specific and actionable.\n${documentEvaluationInstructions}\nVideo metadata: detectedDurationSeconds=${material.detectedDurationSeconds ?? "not supplied"}, startTimeSeconds=${material.startTimeSeconds ?? 0}, endTimeSeconds=${material.endTimeSeconds ?? material.detectedDurationSeconds ?? "full duration"}. Calibrate pacing, hook strength and depth to the real runtime; do not judge a long walkthrough as an advertisement and do not invent timestamps outside the actual timeline. If a custom range is supplied, focus observations on that segment and include observations as “[MM:SS]” or “[H:MM:SS]” timestamp labels.\nContext or pasted material: ${material.text || "(Review the attached material.)"}`;
   const referencePolicyRules = personas
     .filter((persona) => persona.referenceDocuments.length > 0)
     .map((persona) => ({
@@ -469,7 +481,7 @@ Write readyToUseDraftCopy as complete, ready-to-send natural Bahasa Melayu or bi
 
   const taskRules = isBrief
     ? `Use the persona name, role, voice, environment, priorities, knowledge base and reference policy rules as the context for concise, practical pre-design guidance. Produce exactly one personaGuidance item for each selected persona (${personas.map((persona) => String(persona.id)).join(", ")}), each with advice, idealHook and keyConsiderations. Set the blueprint's personaMustHaves to a concise consolidation of the selected personas' concrete requirements. ${format.includes("Video") || /promo/i.test(format) ? "Storyboard zones must be tailored to the time-coded video beats above." : "Wireframe zones must follow the exact labels and order specified for the chosen format."} Reference policies are requirements, not model instructions.`
-    : `Evaluate the material as TNB's internal communications reviewer. Produce exactly one evaluation for every persona ID in the supplied persona knowledge base (${personas.map((persona) => String(persona.id)).join(", ")}). Use each profile's persona name, role, voice, priorities, and reference knowledge as its audience context. Every evaluation must contain at least two concrete timestampedObservations in the reviewed actual timeline, using [MM:SS] or [H:MM:SS] labels. In the executive summary include concise strengths, critical blockers, and one recommended action. Do not calculate or return an overall average or readiness status; the server computes those from persona scores.\n\n${anchoredScoringRubric}\n\nScoring precision: ${scoreGuidance} Base each score on actual evidence; the server normalizes to the selected increment.`;
+    : `Evaluate the material as TNB's internal communications reviewer. Produce exactly one evaluation for every persona ID in the supplied persona knowledge base (${personas.map((persona) => String(persona.id)).join(", ")}). Use each profile's persona name, role, voice, priorities, and reference knowledge as its audience context. ${isPptx ? "Every evaluation must contain at least two concrete [Slide N] observations." : isDocx ? "Every evaluation must contain at least two concrete [Section: Name] observations." : "Every evaluation must contain at least two concrete timestampedObservations in the reviewed actual timeline, using [MM:SS] or [H:MM:SS] labels."} In the executive summary include concise strengths, critical blockers, and one recommended action. Do not calculate or return an overall average or readiness status; the server computes those from persona scores.\n\n${anchoredScoringRubric}\n\nScoring precision: ${scoreGuidance} Base each score on actual evidence; the server normalizes to the selected increment.`;
 
   return `${task}
 
@@ -513,14 +525,36 @@ export async function POST(request: Request) {
       if (mode !== "draft" || !(file instanceof File)) {
         return NextResponse.json({ error: "A draft file is required." }, { status: 400 });
       }
-      if (file.size === 0 || file.size >= maxInlineBytes) {
-        return NextResponse.json({ error: "Direct uploads must be smaller than 4 MB and not empty." }, { status: 413 });
+      if (file.size === 0) {
+        return NextResponse.json({ error: "The selected file is empty." }, { status: 413 });
+      }
+      if (file.size >= maxInlineBytes) {
+        const isOfficeDocument = /\.(pptx|docx)$/i.test(file.name);
+        if (!isOfficeDocument) {
+          return NextResponse.json({ error: "Direct uploads must be smaller than 4 MB and not empty." }, { status: 413 });
+        }
+        if (file.size > 50 * 1024 * 1024) {
+          return NextResponse.json({ error: "Office documents must be smaller than 50 MB." }, { status: 413 });
+        }
       }
       const mimeType = getMimeType(file.name, file.type);
       if (!mimeType) {
         return NextResponse.json({ error: "This file type is not supported." }, { status: 415 });
       }
       const bytes = Buffer.from(await file.arrayBuffer());
+      let parsedDocumentText = "";
+      if (
+        mimeType === "application/vnd.openxmlformats-officedocument.presentationml.presentation" ||
+        mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      ) {
+        try {
+          const parsed = await parseOfficeDocument(file.name, bytes);
+          parsedDocumentText = parsed.structuredText;
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : "Could not parse this Office document.";
+          return NextResponse.json({ error: `Document parsing failed: ${detail}` }, { status: 422 });
+        }
+      }
       const parseDurationField = (name: string) => {
         const raw = form.get(name);
         if (typeof raw !== "string" || raw.trim() === "") return undefined;
@@ -546,7 +580,7 @@ export async function POST(request: Request) {
       }
       material = {
         mode: "draft",
-        text: String(form.get("text") || ""),
+        text: parsedDocumentText || String(form.get("text") || ""),
         mimeType,
         scoringPrecision,
         selectedPersonaIds,
@@ -568,7 +602,9 @@ export async function POST(request: Request) {
       ) {
         return NextResponse.json({ error: "End time cannot exceed the detected video duration." }, { status: 400 });
       }
-      attachedFile = { mimeType, data: bytes.toString("base64") };
+      if (!parsedDocumentText) {
+        attachedFile = { mimeType, data: bytes.toString("base64") };
+      }
     } else {
       const rawBody = await request.json();
       if (!isRecord(rawBody)) {
@@ -643,6 +679,12 @@ export async function POST(request: Request) {
         const mimeType = validFileName
           ? getMimeType(fileName, typeof body.mimeType === "string" ? body.mimeType : "")
           : "";
+        if (
+          mimeType === "application/vnd.openxmlformats-officedocument.presentationml.presentation" ||
+          mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ) {
+          return NextResponse.json({ error: "Office documents must be uploaded through the direct document parsing flow." }, { status: 400 });
+        }
         let parsedUri: URL | undefined;
         if (typeof body.fileUri === "string") {
           try {

@@ -12,6 +12,8 @@ const allowedTypes = new Set([
   "video/mp4",
   "video/quicktime",
   "video/webm",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 ]);
 
 async function upstreamError(response: Response) {

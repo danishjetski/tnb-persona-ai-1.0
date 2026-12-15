@@ -11,6 +11,8 @@ const allowedMimeTypes = new Set([
   "image/png",
   "image/jpeg",
   "image/webp",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
